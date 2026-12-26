@@ -41,6 +41,10 @@ const MAX_PACKET: usize = HDR_LEN + BUF_ALLOC as usize;
 /// Replies to guest packets held while the guest posts no rx buffer. Past this,
 /// further replies are dropped: a driver never has this many outstanding.
 const MAX_REPLIES: usize = if cfg!(kani) { 1 } else { 1024 };
+/// Data packets one connection may queue per pump. The guest's credit alone is no
+/// bound (it can advertise 4 GiB), and a per-connection cap keeps one busy stream
+/// from starving the others.
+const MAX_RW_BURST: usize = 256;
 /// A nominal RW payload cap used by tests. At run time the payload is instead
 /// sized to the guest's actual posted rx buffer (see `poll_rx`/`pump`), which on
 /// Linux is under a page once skb overhead is accounted for.
@@ -363,7 +367,7 @@ impl VsockDevice {
             // Host→guest bytes, bounded by the guest's credit window and the rx
             // buffer it posted (max_payload).
             if self.conns[idx].up {
-                loop {
+                for _ in 0..MAX_RW_BURST {
                     let window = self.conns[idx].guest_window() as usize;
                     let take = window.min(max_payload);
                     if take == 0 {
@@ -773,6 +777,35 @@ mod tests {
         dev.on_guest_packet(&guest_pkt(40001, 1024, OP_REQUEST, 0, b""));
         assert_eq!(dev.conns.len(), 1);
         assert_eq!(dev.conns[0].to_host, b"ping");
+    }
+
+    /// Whatever credit the guest claims, one pump queues a bounded burst per
+    /// connection. The rest waits in the socket and arrives later, in order.
+    #[test]
+    fn a_pump_queues_a_bounded_burst_per_connection() {
+        let sent: Vec<u8> = (0..3 * MAX_RW_BURST).map(|i| i as u8).collect();
+        let mut dev = null_dev();
+        let mut peers = Vec::new();
+        for gp in [40000, 40001] {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            b.write_all(&sent).unwrap();
+            peers.push(b);
+            dev.backend = Box::new(TestBackend { dialed: Some(a), incoming: VecDeque::new() });
+            let mut req = guest_pkt(gp, 1024, OP_REQUEST, 0, b"");
+            req[36..40].copy_from_slice(&u32::MAX.to_le_bytes()); // buf_alloc
+            dev.on_guest_packet(&req);
+        }
+        dev.rx.clear();
+
+        let mut received = [Vec::new(), Vec::new()];
+        for _ in 0..3 {
+            dev.pump(1);
+            assert_eq!(dev.rx.len(), 2 * MAX_RW_BURST);
+            for p in dev.rx.drain(..) {
+                received[(hdr(&p).0 - 40000) as usize].extend_from_slice(&p[HDR_LEN..]);
+            }
+        }
+        assert_eq!(received, [sent.clone(), sent]);
     }
 
     #[test]
