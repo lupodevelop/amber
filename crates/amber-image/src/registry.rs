@@ -161,21 +161,25 @@ impl Client {
     }
 
     pub fn fetch_manifest(&mut self) -> Result<Manifest> {
-        let url = format!("{}/manifests/{}", self.base, self.reference);
-        let body = self.get(&url, ACCEPT_MANIFEST)?.into_string()?;
-        let v: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| Error::Json(e.to_string()))?;
-
+        let reference = self.reference.clone();
+        let v = self.manifest_json(&reference)?;
         // A multi-arch index: pick the arm64/linux image and fetch its manifest.
         if v.get("manifests").is_some() {
             let digest = pick_arm64(&v)?;
-            let url = format!("{}/manifests/{}", self.base, digest);
-            let body = self.get(&url, ACCEPT_MANIFEST)?.into_string()?;
-            let v: serde_json::Value =
-                serde_json::from_str(&body).map_err(|e| Error::Json(e.to_string()))?;
-            return parse_manifest(&v);
+            return parse_manifest(&self.manifest_json(&digest)?);
         }
         parse_manifest(&v)
+    }
+
+    /// Fetch a manifest by tag or digest. A digest names exact bytes, so the body
+    /// must hash to it; a tag (which cannot contain ':') has nothing to check.
+    fn manifest_json(&mut self, reference: &str) -> Result<serde_json::Value> {
+        let url = format!("{}/manifests/{reference}", self.base);
+        let body = self.get(&url, ACCEPT_MANIFEST)?.into_string()?;
+        if reference.contains(':') {
+            verify_digest(reference, body.as_bytes())?;
+        }
+        serde_json::from_str(&body).map_err(|e| Error::Json(e.to_string()))
     }
 
     pub fn fetch_config(&mut self, digest: &str) -> Result<ImageConfig> {
@@ -183,11 +187,7 @@ impl Client {
         let body = self.get(&url, "application/octet-stream")?.into_string()?;
         // Verify the config blob against its digest: the manifest references it by
         // sha256, so a mirror/MITM must not be able to swap entrypoint/cmd/env.
-        let want = sha256_hex(digest)?;
-        let got = hex::encode(Sha256::digest(body.as_bytes()));
-        if got != want {
-            return Err(Error::Digest { want: want.to_string(), got });
-        }
+        verify_digest(digest, body.as_bytes())?;
         parse_config(body.as_bytes())
     }
 
@@ -247,6 +247,15 @@ fn sha256_hex(digest: &str) -> Result<&str> {
         .ok_or_else(|| Error::Registry(format!("unsupported digest {digest:?}")))
 }
 
+fn verify_digest(digest: &str, body: &[u8]) -> Result<()> {
+    let want = sha256_hex(digest)?;
+    let got = hex::encode(Sha256::digest(body));
+    if got != want {
+        return Err(Error::Digest { want: want.to_string(), got });
+    }
+    Ok(())
+}
+
 fn parse_manifest(v: &serde_json::Value) -> Result<Manifest> {
     let digest = |blob: &serde_json::Value| -> Result<String> {
         let d = blob["digest"].as_str().unwrap_or_default();
@@ -276,6 +285,7 @@ fn pick_arm64(index: &serde_json::Value) -> Result<String> {
         let os = plat["os"].as_str().unwrap_or("");
         if arch == "arm64" && os == "linux" {
             if let Some(d) = m["digest"].as_str() {
+                sha256_hex(d)?;
                 return Ok(d.to_string());
             }
         }
@@ -367,6 +377,77 @@ mod tests {
 
     fn client(base: String, reference: &str) -> Client {
         Client { base, repository: "img".into(), reference: reference.into(), token: None }
+    }
+
+    /// Serve `bodies` in order, one per connection, and return the base URL.
+    fn serve(bodies: Vec<String>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for body in bodies {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap() == 1 {
+                    request.push(byte[0]);
+                }
+                let len = body.len();
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}")
+                    .unwrap();
+            }
+        });
+        base
+    }
+
+    fn image_manifest() -> String {
+        let digest = digest_of(b"blob");
+        serde_json::json!({ "config": { "digest": digest }, "layers": [{ "digest": digest }] })
+            .to_string()
+    }
+
+    fn index_of(digest: &str) -> String {
+        let platform = serde_json::json!({ "architecture": "arm64", "os": "linux" });
+        serde_json::json!({ "manifests": [{ "digest": digest, "platform": platform }] }).to_string()
+    }
+
+    #[test]
+    fn a_pinned_manifest_must_match_its_digest() {
+        let body = image_manifest();
+        let pinned = digest_of(body.as_bytes());
+        assert!(client(serve(vec![body.clone()]), &pinned).fetch_manifest().is_ok());
+
+        let other = digest_of(b"something else");
+        let err = client(serve(vec![body]), &other).fetch_manifest().err();
+        assert!(matches!(err, Some(Error::Digest { .. })));
+    }
+
+    #[test]
+    fn the_image_picked_from_an_index_must_match_its_digest() {
+        let body = image_manifest();
+        let index = index_of(&digest_of(body.as_bytes()));
+        assert!(client(serve(vec![index, body.clone()]), "latest").fetch_manifest().is_ok());
+
+        let index = index_of(&digest_of(b"something else"));
+        let err = client(serve(vec![index, body]), "latest").fetch_manifest().err();
+        assert!(matches!(err, Some(Error::Digest { .. })));
+    }
+
+    #[test]
+    fn the_config_must_match_its_digest() {
+        let body = r#"{"config":{"Cmd":["sh"]}}"#.to_string();
+        let digest = digest_of(body.as_bytes());
+        let config = client(serve(vec![body.clone()]), "latest").fetch_config(&digest).unwrap();
+        assert_eq!(config.cmd, ["sh"]);
+
+        let other = digest_of(b"something else");
+        let err = client(serve(vec![body]), "latest").fetch_config(&other).err();
+        assert!(matches!(err, Some(Error::Digest { .. })));
+    }
+
+    #[test]
+    fn an_index_entry_without_a_sha256_digest_is_refused() {
+        let index = serde_json::from_str(&index_of("latest")).unwrap();
+        assert!(pick_arm64(&index).is_err());
     }
 
     #[test]
