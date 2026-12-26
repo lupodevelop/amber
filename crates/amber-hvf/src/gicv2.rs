@@ -300,54 +300,53 @@ impl GicV2 {
         // Read the `ncpu` banks the blob actually holds; any extra stay default.
         self.cpus = vec![CpuBank::default(); ncpu.max(self.cpus.len())];
         self.dist_enabled = next() != 0;
-        for k in 0..ncpu {
-            let bank = &mut self.cpus[k];
+        for bank in self.cpus.iter_mut().take(ncpu) {
             bank.cpu_enabled = next() != 0;
             bank.pmr = next();
-            for i in 0..PRIVATE {
-                bank.enabled[i] = next() != 0;
+            for v in &mut bank.enabled {
+                *v = next() != 0;
             }
-            for i in 0..PRIVATE {
-                bank.pending[i] = next() != 0;
+            for v in &mut bank.pending {
+                *v = next() != 0;
             }
-            for i in 0..PRIVATE {
-                bank.active[i] = next() != 0;
+            for v in &mut bank.active {
+                *v = next() != 0;
             }
-            for i in 0..PRIVATE {
-                bank.level[i] = next() != 0;
+            for v in &mut bank.level {
+                *v = next() != 0;
             }
-            for i in 0..PRIVATE {
-                bank.edge[i] = next() != 0;
+            for v in &mut bank.edge {
+                *v = next() != 0;
             }
-            for i in 0..PRIVATE {
-                bank.priority[i] = next();
+            for v in &mut bank.priority {
+                *v = next();
             }
-            for i in 0..16 {
-                bank.sgi_src[i] = next();
+            for v in &mut bank.sgi_src {
+                *v = next();
             }
             let n = next() as usize;
             bank.running = (0..n).map(|_| next()).collect();
         }
-        for i in 0..NUM_INTID {
-            self.enabled[i] = next() != 0;
+        for v in &mut self.enabled {
+            *v = next() != 0;
         }
-        for i in 0..NUM_INTID {
-            self.pending[i] = next() != 0;
+        for v in &mut self.pending {
+            *v = next() != 0;
         }
-        for i in 0..NUM_INTID {
-            self.active[i] = next() != 0;
+        for v in &mut self.active {
+            *v = next() != 0;
         }
-        for i in 0..NUM_INTID {
-            self.level[i] = next() != 0;
+        for v in &mut self.level {
+            *v = next() != 0;
         }
-        for i in 0..NUM_INTID {
-            self.edge[i] = next() != 0;
+        for v in &mut self.edge {
+            *v = next() != 0;
         }
-        for i in 0..NUM_INTID {
-            self.priority[i] = next();
+        for v in &mut self.priority {
+            *v = next();
         }
-        for i in 0..NUM_INTID {
-            self.targets[i] = next();
+        for v in &mut self.targets {
+            *v = next();
         }
     }
 
