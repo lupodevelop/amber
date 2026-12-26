@@ -175,3 +175,27 @@ pub fn decode_data_abort(esr: u64, ipa: u64, get_x: impl Fn(u8) -> u64) -> Optio
     let write = if wnr == 1 { Some(get_x(srt)) } else { None };
     Some((MmioAccess { ipa, size, write }, srt))
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any syndrome decodes to a register that exists and a size the bus accepts,
+    /// and only writes carry a value.
+    #[kani::proof]
+    fn data_abort_decoding_is_total() {
+        let (esr, ipa, value): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        let asked = std::cell::Cell::new(None);
+        let decoded = decode_data_abort(esr, ipa, |reg| {
+            asked.set(Some(reg));
+            value
+        });
+        if let Some((access, reg)) = decoded {
+            assert!(reg < 32);
+            assert!(matches!(access.size, 1 | 2 | 4 | 8));
+            assert_eq!(access.ipa, ipa);
+            assert_eq!(access.write, asked.get().map(|_| value));
+            assert!(asked.get().is_none_or(|r| r == reg));
+        }
+    }
+}
