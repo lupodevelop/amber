@@ -173,8 +173,12 @@ mod smoltcp_backend {
             });
         }
         if sock.can_send() && !*host_done {
+            // Read no more than the send buffer can take: bytes already read from the
+            // host have nowhere else to wait. can_send() means there is room, so an
+            // empty read is always EOF.
             let mut buf = [0u8; 32 * 1024];
-            match host.read(&mut buf) {
+            let room = (sock.send_capacity() - sock.send_queue()).min(buf.len());
+            match host.read(&mut buf[..room]) {
                 Ok(0) => {
                     *host_done = true;
                     sock.close();
@@ -605,6 +609,56 @@ mod smoltcp_backend {
             let dst = IpAddress::Ipv4(ip.dst_addr());
             let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
             tcp.verify_checksum(&src, &dst)
+        }
+
+        /// A guest that reads slower than the host sends keeps the send buffer
+        /// nearly full. Every byte must still arrive, in order.
+        #[test]
+        fn a_slow_guest_receives_every_byte() {
+            let mut net = SmoltcpBackend::new();
+            let mut link = Bridge { rx: Arc::default(), tx: Arc::default() };
+            let config = Config::new(HardwareAddress::Ethernet(EthernetAddress([2, 0, 0, 0, 0, 9])));
+            let mut guest = Interface::new(config, &mut link, net.now());
+            guest.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(GUEST), 24)).unwrap());
+            let mut sockets = SocketSet::new(Vec::new());
+            let buffer = || tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
+            let mut server = tcp::Socket::new(buffer(), buffer());
+            server.listen(80).unwrap();
+            let handle = sockets.add(server);
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            net.accepted.lock().unwrap().push_back((listener.accept().unwrap().0, 80));
+
+            // Each word holds its own index, so a gap shows up wherever it falls.
+            let sent: Vec<u8> = (0..256 * 1024u32).flat_map(u32::to_le_bytes).collect();
+            let data = sent.clone();
+            let writer = std::thread::spawn(move || client.write_all(&data));
+
+            let mut received = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                while let Some(frame) = net.poll() {
+                    link.rx.lock().unwrap().push_back(frame);
+                }
+                guest.poll(net.now(), &mut link, &mut sockets);
+                while let Some(frame) = link.tx.lock().unwrap().pop_front() {
+                    net.send(&frame);
+                }
+                let sock = sockets.get_mut::<tcp::Socket>(handle);
+                if sock.can_recv() {
+                    let mut chunk = [0u8; 4000];
+                    let n = sock.recv_slice(&mut chunk).unwrap();
+                    received.extend_from_slice(&chunk[..n]);
+                } else if sock.state() == tcp::State::CloseWait {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "stalled at {} bytes", received.len());
+            }
+
+            writer.join().unwrap().unwrap();
+            assert_eq!(received.len(), sent.len());
+            assert!(received == sent, "bytes arrived out of order");
         }
 
         #[test]
