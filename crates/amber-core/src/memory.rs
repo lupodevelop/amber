@@ -282,3 +282,41 @@ mod tests {
         assert!(r.host_ptr_at(BASE - 1, 1).is_none());
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every base, length and guest address, a range is accepted exactly when
+    /// it lies inside RAM. The expected answer is computed in u128, where the sums
+    /// cannot overflow.
+    #[kani::proof]
+    fn offset_accepts_exactly_the_ranges_inside_ram() {
+        let ram = GuestRam { host: NonNull::dangling().as_ptr(), base: kani::any(), len: kani::any() };
+        let (gpa, n): (u64, usize) = (kani::any(), kani::any());
+
+        let (start, base) = (gpa as u128, ram.base as u128);
+        let inside = start >= base && start - base + n as u128 <= ram.len as u128;
+
+        let off = ram.offset(gpa, n);
+        assert_eq!(off.is_some(), inside);
+        if let Some(off) = off {
+            assert_eq!(off as u128, start - base);
+        }
+    }
+
+    /// Any guest address and any length up to the buffer: Kani checks that the
+    /// copies never leave the backing array. RAM and buffer sizes are bounded.
+    #[kani::proof]
+    fn reads_and_writes_stay_inside_ram() {
+        let mut backing = [0u8; 32];
+        let ram = GuestRam { host: backing.as_mut_ptr(), base: kani::any(), len: backing.len() };
+        let gpa: u64 = kani::any();
+        let mut buf: [u8; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+
+        assert_eq!(ram.write(gpa, &buf[..n]), ram.in_range(gpa, n));
+        assert_eq!(ram.read(gpa, &mut buf[..n]), ram.in_range(gpa, n));
+    }
+}
