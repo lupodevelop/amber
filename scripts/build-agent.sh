@@ -7,7 +7,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 command -v docker >/dev/null || { echo "need docker"; exit 1; }
 
 echo "==> building amber-agent (aarch64-musl, static)"
-docker run --rm -v "$ROOT/agent:/agent" -w /agent rust:bookworm bash -euc '
+docker run --rm -v "$ROOT/agent:/agent" -v "$ROOT/rust-toolchain.toml:/rust-toolchain.toml:ro" \
+  -w /agent rust:bookworm bash -euc '
+  rustup toolchain install >/dev/null 2>&1
   rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1
   CARGO_TARGET_DIR=/agent/target cargo build --release --target aarch64-unknown-linux-musl 2>&1 \
     | grep -E "^error|Finished" | tail -1
