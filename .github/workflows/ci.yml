@@ -33,7 +33,7 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit
 
-  # Bounded model checking of the guest RAM bounds checks.
+  # Bounded model checking of the code that handles guest-controlled input.
   proofs:
     name: formal proofs (Kani)
     runs-on: ubuntu-latest
@@ -46,7 +46,7 @@ jobs:
           cargo install kani-verifier --version "$KANI_VERSION" --locked
           cargo kani setup
       - name: check proofs
-        run: cargo kani -p amber-core
+        run: cargo kani -p amber-core -p amber-hvf -j --output-format terse
 
   # The Linux sandbox (seccomp + Landlock) is the host-protection barrier and is
   # untestable on macOS, so it gets its own arm64-Linux job. Cheap: build + run the
