@@ -90,13 +90,8 @@ impl GuestMemory {
     /// Copy `bytes` into the guest at guest-physical `gpa`. Used to place the
     /// kernel image and the DTB before boot.
     pub fn write(&self, gpa: u64, bytes: &[u8]) -> Result<()> {
-        let off = gpa
-            .checked_sub(self.base)
-            .filter(|o| (*o as usize).checked_add(bytes.len()).is_some_and(|e| e <= self.len))
-            .ok_or_else(|| Error::Loader(format!("write {:#x}+{} out of range", gpa, bytes.len())))?
-            as usize;
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.host.as_ptr().add(off), bytes.len());
+        if !self.ram().write(gpa, bytes) {
+            return Err(Error::Loader(format!("write {:#x}+{} out of range", gpa, bytes.len())));
         }
         Ok(())
     }
