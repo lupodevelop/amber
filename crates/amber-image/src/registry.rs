@@ -183,7 +183,7 @@ impl Client {
         let body = self.get(&url, "application/octet-stream")?.into_string()?;
         // Verify the config blob against its digest: the manifest references it by
         // sha256, so a mirror/MITM must not be able to swap entrypoint/cmd/env.
-        let want = digest.strip_prefix("sha256:").unwrap_or(digest);
+        let want = sha256_hex(digest)?;
         let got = hex::encode(Sha256::digest(body.as_bytes()));
         if got != want {
             return Err(Error::Digest { want: want.to_string(), got });
@@ -194,7 +194,7 @@ impl Client {
     /// Download a blob into `cache_dir/<hex>`, verifying its sha256. Cached hits
     /// (already present, named by digest) are returned without re-downloading.
     pub fn fetch_blob(&mut self, digest: &str, cache_dir: &Path) -> Result<PathBuf> {
-        let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+        let hex = sha256_hex(digest)?;
         let path = cache_dir.join(hex);
         if path.exists() {
             return Ok(path);
@@ -238,17 +238,28 @@ impl Client {
     }
 }
 
+/// The hex part of a `sha256:<64 lowercase hex>` digest. Digests come from the
+/// registry and become file names in the cache, so any other shape is refused.
+fn sha256_hex(digest: &str) -> Result<&str> {
+    digest
+        .strip_prefix("sha256:")
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or_else(|| Error::Registry(format!("unsupported digest {digest:?}")))
+}
+
 fn parse_manifest(v: &serde_json::Value) -> Result<Manifest> {
-    let config_digest = v["config"]["digest"]
-        .as_str()
-        .ok_or_else(|| Error::Registry("manifest has no config digest".into()))?
-        .to_string();
+    let digest = |blob: &serde_json::Value| -> Result<String> {
+        let d = blob["digest"].as_str().unwrap_or_default();
+        sha256_hex(d)?;
+        Ok(d.to_string())
+    };
+    let config_digest = digest(&v["config"])?;
     let layers = v["layers"]
         .as_array()
         .ok_or_else(|| Error::Registry("manifest has no layers".into()))?
         .iter()
-        .filter_map(|l| l["digest"].as_str().map(|d| Layer { digest: d.to_string() }))
-        .collect();
+        .map(|l| Ok(Layer { digest: digest(l)? }))
+        .collect::<Result<_>>()?;
     Ok(Manifest {
         config_digest,
         layers,
@@ -348,6 +359,58 @@ mod tests {
         assert!(validate_realm("https://localhost:8080/token").is_err());
         assert!(validate_realm("https://10.0.0.5/token").is_err());
         assert!(validate_realm("https://[::1]/token").is_err());
+    }
+
+    fn digest_of(bytes: &[u8]) -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    }
+
+    fn client(base: String, reference: &str) -> Client {
+        Client { base, repository: "img".into(), reference: reference.into(), token: None }
+    }
+
+    #[test]
+    fn manifest_digests_must_be_sha256() {
+        let good = digest_of(b"blob");
+        let manifest = |config: &str, layer: &str| {
+            parse_manifest(&serde_json::json!({
+                "config": { "digest": config },
+                "layers": [{ "digest": layer }],
+            }))
+        };
+        assert_eq!(manifest(&good, &good).unwrap().layers[0].digest, good);
+
+        let upper = good.to_uppercase().replace("SHA256", "sha256");
+        let bare = good.trim_start_matches("sha256:");
+        let short = &good[..good.len() - 1];
+        let long = format!("{good}0");
+        let hidden = format!("sha256:../{}", &bare[3..]);
+        for bad in ["", "/etc/hosts", "../x", "sha256:../x", &upper, bare, short, &long, &hidden] {
+            assert!(manifest(bad, &good).is_err(), "config {bad:?}");
+            assert!(manifest(&good, bad).is_err(), "layer {bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_layer_without_a_digest_is_an_error() {
+        let v = serde_json::json!({ "config": { "digest": digest_of(b"c") }, "layers": [{}] });
+        assert!(parse_manifest(&v).is_err());
+    }
+
+    /// An existing file named by the digest used to count as a cache hit.
+    #[test]
+    fn fetch_blob_never_returns_a_file_outside_the_cache() {
+        let root = std::env::temp_dir().join(format!("amber-blob-{}", std::process::id()));
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let outside = root.join("private");
+        std::fs::write(&outside, b"host data").unwrap();
+
+        let mut c = client("http://127.0.0.1:1".into(), "latest");
+        for digest in ["../private", "sha256:../private", outside.to_str().unwrap()] {
+            assert!(c.fetch_blob(digest, &cache).is_err(), "{digest}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
