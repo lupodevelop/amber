@@ -126,6 +126,12 @@ pub struct GuestRam {
 unsafe impl Send for GuestRam {}
 
 impl GuestRam {
+    /// A view of `backing` at any guest address, for proofs in other modules.
+    #[cfg(kani)]
+    pub(crate) fn any_over(backing: &mut [u8]) -> Self {
+        GuestRam { host: backing.as_mut_ptr(), base: kani::any(), len: backing.len() }
+    }
+
     fn offset(&self, gpa: u64, n: usize) -> Option<usize> {
         let off = gpa.checked_sub(self.base)? as usize;
         (off.checked_add(n)? <= self.len).then_some(off)
