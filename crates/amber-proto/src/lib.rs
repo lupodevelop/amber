@@ -36,9 +36,19 @@ pub fn socket_path() -> PathBuf {
 #[serde(tag = "op")]
 pub enum Request {
     /// Cast a VM, run argv, stream I/O, discard.
-    RunOneShot { reference: String, argv: Vec<String> },
+    RunOneShot {
+        reference: String,
+        argv: Vec<String>,
+        #[serde(default)]
+        opts: RunOpts,
+    },
     /// Cast a VM that keeps running in the background; output goes to its log.
-    RunDetached { reference: String, argv: Vec<String> },
+    RunDetached {
+        reference: String,
+        argv: Vec<String>,
+        #[serde(default)]
+        opts: RunOpts,
+    },
     /// Stream a VM's captured log.
     Logs { id: String },
     /// List live VMs.
@@ -94,6 +104,79 @@ pub enum Reply {
     Error { message: String },
 }
 
+/// Per-VM options a client may set at launch. They apply to that VM alone;
+/// anything unset keeps the default.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct RunOpts {
+    /// Guest CPUs (`AMBER_VCPUS`). None leaves the default.
+    #[serde(default)]
+    pub vcpus: Option<u32>,
+    /// RAM cap in MiB (`AMBER_MEM`). None leaves the default.
+    #[serde(default)]
+    pub ram_mib: Option<u64>,
+    /// Host:guest port forwards (`AMBER_PORTS`).
+    #[serde(default)]
+    pub ports: Vec<PortMap>,
+    /// Disable guest networking (`AMBER_NET=none`).
+    #[serde(default)]
+    pub no_net: bool,
+}
+
+impl RunOpts {
+    /// The RAM cap in bytes, if one was asked for. Zero counts as unset, which is
+    /// how the VM process reads it too.
+    pub fn ram_bytes(&self) -> Option<u64> {
+        self.ram_mib.filter(|m| *m > 0).map(|m| m.saturating_mul(1 << 20))
+    }
+
+    /// The environment variables that carry these options to the VM process.
+    pub fn env(&self) -> Vec<(&'static str, String)> {
+        let mut env = Vec::new();
+        if let Some(v) = self.vcpus {
+            env.push(("AMBER_VCPUS", v.to_string()));
+        }
+        if let Some(b) = self.ram_bytes() {
+            env.push(("AMBER_MEM", b.to_string()));
+        }
+        if self.no_net {
+            env.push(("AMBER_NET", "none".to_string()));
+        }
+        if !self.ports.is_empty() {
+            let list: Vec<String> = self.ports.iter().map(PortMap::to_string).collect();
+            env.push(("AMBER_PORTS", list.join(",")));
+        }
+        env
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortMap {
+    pub host: u16,
+    pub guest: u16,
+}
+
+impl std::fmt::Display for PortMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.guest)
+    }
+}
+
+impl std::str::FromStr for PortMap {
+    type Err = String;
+
+    /// `host:guest`, or a bare port meaning the same on both sides.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let port = |p: &str| p.trim().parse::<u16>().map_err(|_| format!("bad port {p:?}"));
+        match s.split_once(':') {
+            Some((h, g)) => Ok(PortMap { host: port(h)?, guest: port(g)? }),
+            None => {
+                let p = port(s)?;
+                Ok(PortMap { host: p, guest: p })
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct VmInfo {
     pub id: String,
@@ -108,6 +191,9 @@ pub struct VmInfo {
     /// Whether the VM is currently paused (frozen via `pause`).
     #[serde(default)]
     pub paused: bool,
+    /// Port forwards this VM was started with, so a client can say how to reach it.
+    #[serde(default)]
+    pub ports: Vec<PortMap>,
 }
 
 /// Current Unix time in whole seconds.
@@ -214,5 +300,51 @@ mod tests {
         buf.extend_from_slice(&10u32.to_le_bytes());
         buf.extend_from_slice(b"abc"); // only 3 of the promised 10 bytes
         assert!(read_frame(&mut Cursor::new(buf)).is_err());
+    }
+
+    #[test]
+    fn port_maps_round_trip_through_their_text_form() {
+        use std::str::FromStr;
+        assert_eq!(PortMap::from_str("8080:80").unwrap(), PortMap { host: 8080, guest: 80 });
+        assert_eq!(PortMap::from_str("22").unwrap(), PortMap { host: 22, guest: 22 });
+        assert_eq!(PortMap { host: 8080, guest: 80 }.to_string(), "8080:80");
+        assert!(PortMap::from_str("8080:").is_err());
+        assert!(PortMap::from_str("99999:80").is_err()); // past u16
+    }
+
+    #[test]
+    fn a_run_request_without_opts_still_decodes() {
+        // Frames written by a pre-upgrade client carry no `opts` field.
+        let json = r#"{"op":"RunDetached","reference":"alpine:3","argv":[]}"#;
+        let back: Request = serde_json::from_str(json).unwrap();
+        match back {
+            Request::RunDetached { opts, .. } => {
+                assert!(opts.ports.is_empty() && opts.vcpus.is_none() && !opts.no_net)
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn only_the_options_that_were_set_reach_the_vm() {
+        assert!(RunOpts::default().env().is_empty());
+        let opts = RunOpts {
+            vcpus: Some(2),
+            ram_mib: Some(256),
+            ports: vec![PortMap { host: 8080, guest: 80 }, PortMap { host: 22, guest: 22 }],
+            no_net: true,
+        };
+        let env: std::collections::HashMap<_, _> = opts.env().into_iter().collect();
+        assert_eq!(env["AMBER_VCPUS"], "2");
+        assert_eq!(env["AMBER_MEM"], (256u64 << 20).to_string());
+        assert_eq!(env["AMBER_NET"], "none");
+        assert_eq!(env["AMBER_PORTS"], "8080:80,22:22");
+    }
+
+    #[test]
+    fn a_ram_cap_never_wraps_to_a_small_one() {
+        let cap = |m| RunOpts { ram_mib: Some(m), ..Default::default() }.ram_bytes();
+        assert_eq!(cap(u64::MAX), Some(u64::MAX));
+        assert_eq!(cap(0), None);
     }
 }

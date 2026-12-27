@@ -8,9 +8,9 @@
 
 mod daemon;
 mod manifest;
-mod proto;
 
 use amber_core::{Vm, VmConfig};
+use amber_proto as proto;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
@@ -78,8 +78,11 @@ amber — fast, isolated microVM sandboxes on Apple Silicon
 usage: amber <command> [args]
 
   run & exec
-    run [-d] <image|template> [-- <argv>]   boot a microVM and run a command
+    run [-d] [opts] <image|template> [-- <argv>]
+                                            boot a microVM and run a command
                                             (-d: detached, prints an id)
+                                            opts: -p host:guest, --vcpus N,
+                                                  --ram MiB, --no-net
     exec <template-dir> -- <command>        run a command in a warm fork
     template <image> <dir>                  build a ready-to-exec template
     fork [-i] <template-dir>                fork a template (-i: attach terminal)
@@ -87,7 +90,8 @@ usage: amber <command> [args]
 
   daemon & fleet
     up | down                               start / stop the amberd daemon
-    ps                                      list VMs (ID PID STATE AGE CAP RSS IMAGE)
+    ps                                      list VMs (ID PID STATE AGE CAP RSS
+                                            [PORTS] IMAGE)
     logs <id>                               stream a VM's output
     pause <id> | resume <id>                freeze / unfreeze a running VM
     rm <id>                                 kill a VM
@@ -127,17 +131,28 @@ fn cmd_run(args: &[String]) -> ExitCode {
         None => Vec::new(),
     };
     let detached = head.iter().any(|a| a == "-d" || a == "--detach");
-    let Some(target) = head.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("usage: amber run [-d] <image|template> [-- <argv>...]");
+    let (opts, target) = match parse_run_opts(head) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(target) = target else {
+        eprintln!(
+            "usage: amber run [-d] [-p host:guest] [--vcpus N] [--ram MiB] [--no-net] \
+             <image|template> [-- <argv>...]"
+        );
         return ExitCode::FAILURE;
     };
+    let target = &target;
 
     if detached {
         if !daemon::running() {
             eprintln!("-d needs amberd (run 'amber up')");
             return ExitCode::FAILURE;
         }
-        return match daemon::run_detached(target, &argv) {
+        return match daemon::run_detached(target, &argv, opts) {
             Ok(id) => {
                 println!("{id}");
                 ExitCode::SUCCESS
@@ -150,17 +165,72 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     if !daemon::running() {
-        return cmd_vm(args);
+        // No daemon: the VM runs in this process and reads its options from here.
+        if let Some(e) = daemon::busy_port(&opts) {
+            eprintln!("run failed: {e}");
+            return ExitCode::FAILURE;
+        }
+        for (k, v) in opts.env() {
+            std::env::set_var(k, v);
+        }
+        let mut vm_args = vec!["amber".into(), "__vm".into(), target.clone()];
+        if !argv.is_empty() {
+            vm_args.push("--".into());
+            vm_args.extend(argv);
+        }
+        return cmd_vm(&vm_args);
     }
     // Raw mode so keystrokes reach the guest unbuffered (the guest tty echoes).
     let _raw = RawTerm::enable();
-    match daemon::run_client(target, &argv) {
+    match daemon::run_client(target, &argv, opts) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             eprintln!("run failed: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Parse `run`'s flags into per-VM options, returning them with the target.
+fn parse_run_opts(head: &[String]) -> Result<(proto::RunOpts, Option<String>), String> {
+    let mut opts = proto::RunOpts::default();
+    let mut target = None;
+    let mut it = head.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |flag: &str| -> Result<String, String> {
+            it.next().cloned().ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match arg.as_str() {
+            "-d" | "--detach" => {}
+            "--no-net" => opts.no_net = true,
+            "-p" | "--port" => {
+                for p in value(arg)?.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    opts.ports.push(p.parse()?);
+                }
+            }
+            "--vcpus" => {
+                let v: u32 = value(arg)?.parse().map_err(|_| "--vcpus wants a number".to_string())?;
+                if !(1..=8).contains(&v) {
+                    return Err("--vcpus: 1-8".into());
+                }
+                opts.vcpus = Some(v);
+            }
+            "--ram" => {
+                let m: u64 = value(arg)?.parse().map_err(|_| "--ram wants MiB".to_string())?;
+                if m == 0 {
+                    return Err("--ram wants at least 1 MiB".into());
+                }
+                opts.ram_mib = Some(m);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
+            other => {
+                if target.is_none() {
+                    target = Some(other.to_string());
+                }
+            }
+        }
+    }
+    Ok((opts, target))
 }
 
 fn cmd_balloon(args: &[String]) -> ExitCode {
@@ -306,8 +376,12 @@ fn cmd_ps() -> ExitCode {
             let mib = |b: u64| format!("{}M", b / (1024 * 1024));
             // Color only on a terminal; in a pipe the output stays plain and parseable.
             let (bold, dim, rst) = if tty { ("\x1b[1m", "\x1b[2m", "\x1b[0m") } else { ("", "", "") };
+            // Only widen the table when something is actually forwarded; the
+            // common case has no ports and does not need a column of dashes.
+            let any_ports = vms.iter().any(|v| !v.ports.is_empty());
+            let ports_head = if any_ports { " PORTS       " } else { "" };
             println!(
-                "{bold}{:<8} {:<7} {:<8} {:>5} {:>6} {:>6}  IMAGE{rst}",
+                "{bold}{:<8} {:<7} {:<8} {:>5} {:>6} {:>6} {ports_head} IMAGE{rst}",
                 "ID", "PID", "STATE", "AGE", "CAP", "RSS"
             );
             let paused = vms.iter().filter(|v| v.paused).count();
@@ -321,8 +395,20 @@ fn cmd_ps() -> ExitCode {
                 } else {
                     cell
                 };
+                let ports = if !any_ports {
+                    String::new()
+                } else {
+                    // Keep the column fixed-width so IMAGE stays aligned: show the
+                    // first mapping and count the rest.
+                    let text = match v.ports.split_first() {
+                        None => "-".to_string(),
+                        Some((first, [])) => first.to_string(),
+                        Some((first, rest)) => format!("{first}+{}", rest.len()),
+                    };
+                    format!(" {text:<12}")
+                };
                 println!(
-                    "{:<8} {:<7} {} {:>5} {:>6} {:>6}  {}",
+                    "{:<8} {:<7} {} {:>5} {:>6} {:>6} {ports} {}",
                     v.id,
                     v.pid,
                     state,
@@ -869,8 +955,11 @@ fn cmd_template(args: &[String]) -> ExitCode {
     // Templates carry net + vsock so forked/exec'd sandboxes have internet and the
     // exec control channel. The fork's restore provides fresh backends. The base
     // here is a throwaway: the agent is snapshotted before it dials, so nothing
-    // connects during template creation.
-    std::env::set_var("AMBER_NET", "smoltcp");
+    // connects during template creation. AMBER_NET=none builds one with no network
+    // device, and its forks have none either.
+    if std::env::var_os("AMBER_NET").is_none() {
+        std::env::set_var("AMBER_NET", "smoltcp");
+    }
     std::env::set_var("AMBER_VSOCK", format!("/tmp/amber-tmpl-vsock-{}", std::process::id()));
     std::env::set_var("AMBER_SNAPSHOT", dir);
     std::env::set_var("AMBER_SNAPSHOT_MARKER", "__AMBER_READY__");
@@ -1234,4 +1323,30 @@ fn run(_vm: Vm) -> amber_core::Result<()> {
     Err(amber_core::Error::Backend(
         "no hypervisor backend: amber needs macOS+HVF or Linux+KVM on arm64".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_run_opts;
+
+    fn parse(line: &str) -> Result<(amber_proto::RunOpts, Option<String>), String> {
+        parse_run_opts(&line.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_flag_value_is_not_taken_for_the_image() {
+        let (opts, target) =
+            parse("-d -p 8080:80,22 --vcpus 2 -p 443 --ram 256 --no-net alpine:3").unwrap();
+        assert_eq!(target.as_deref(), Some("alpine:3"));
+        let ports: Vec<_> = opts.ports.iter().map(|p| (p.host, p.guest)).collect();
+        assert_eq!(ports, [(8080, 80), (22, 22), (443, 443)]);
+        assert_eq!((opts.vcpus, opts.ram_mib, opts.no_net), (Some(2), Some(256), true));
+    }
+
+    #[test]
+    fn bad_flags_are_refused() {
+        for line in ["--vcpus 0 a", "--vcpus 9 a", "--ram 0 a", "--ram x a", "-p 1:x a", "--no-nett a", "a -p"] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+    }
 }

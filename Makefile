@@ -41,9 +41,9 @@ check-linux:
 	docker run --rm -v "$(PWD):/work" -w /work rust:bookworm bash -euc '\
 	  rustup toolchain install >/dev/null 2>&1; \
 	  export CARGO_TARGET_DIR=/work/target-linux; \
-	  cargo clippy -p amber -p amber-kvm --all-targets -- -D warnings; \
+	  cargo clippy -p ambervm -p amber-kvm --all-targets -- -D warnings; \
 	  cargo test -p amber-core; \
-	  cargo build -q -p amber; \
+	  cargo build -q -p ambervm; \
 	  /work/target-linux/debug/amber __lockdown-probe | grep -q LOCKDOWN_OK; \
 	  /work/target-linux/debug/amber __lockdown-probe "$$(mktemp -d)" | grep -q LOCKDOWN_OK; \
 	  echo "check-linux: OK (build + clippy + test + lockdown probe)"'

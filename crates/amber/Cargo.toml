@@ -1,5 +1,5 @@
 [package]
-name = "amber"
+name = "ambervm"
 version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ path = "src/main.rs"
 amber-core.workspace = true
 amber-image.workspace = true
 amber-net.workspace = true
+amber-proto.workspace = true
 log.workspace = true
 env_logger.workspace = true
 libc.workspace = true
@@ -23,7 +24,7 @@ serde_json = "1"
 
 [features]
 # Forward to the backend's software-GICv2 mode (macOS arm64 only); selected at
-# runtime with AMBER_GIC=sw. Build: `cargo build -p amber --features swgic`.
+# runtime with AMBER_GIC=sw. Build: `cargo build -p ambervm --features swgic`.
 swgic = ["amber-hvf/swgic"]
 
 # Each backend links only on its host. main.rs cfg-gates the call sites, so the

@@ -19,7 +19,7 @@ hardware) it says so rather than substituting an emulated proxy.
 
 ```sh
 # build + (macOS) codesign for the HVF entitlement
-cargo build --release -p amber
+cargo build --release -p ambervm
 codesign --entitlements amber.entitlements -f -s - target/release/amber   # macOS only
 
 # latency: one template, timed forks/execs

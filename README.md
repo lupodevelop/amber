@@ -87,7 +87,7 @@ cargo build --release
 codesign --entitlements amber.entitlements -s - target/release/amber
 ```
 
-On **arm64 Linux** there is no codesigning: `cargo build --release -p amber`
+On **arm64 Linux** there is no codesigning: `cargo build --release -p ambervm`
 links the KVM backend, and the host needs `/dev/kvm` (your user in the `kvm`
 group). `make check-linux` builds, lints, tests, and runs the lockdown probe in an
 arm64 Linux container, so the Linux paths can be checked from a Mac.
@@ -131,15 +131,21 @@ amber down                            # stop the daemon (reaps all VMs)
 ## Commands
 
 ```text
-amber run [-d] <image|template> [-- <argv>...]   boot a VM and run argv (interactive;
+amber run [-d] [opts] <image|template> [-- <argv>...]
+                                                 boot a VM and run argv (interactive;
                                                   -d = detached, prints an id)
+    opts: -p host:guest   forward a host port to this VM (repeatable)
+          --vcpus N       guest CPUs, 1-8
+          --ram MiB       RAM ceiling for this VM
+          --no-net        no guest networking
 amber template <image> <dir>                     build a ready-to-exec template
 amber exec <template-dir> -- <command>           run a command in a warm fork (exit code)
 amber fork [-i] <template-dir>                    fork a template (-i attaches the terminal)
 amber restore <snapshot-dir>                      resume a snapshot mid-execution
 
 amber up | down                                  start / stop the amberd daemon
-amber ps                                         list VMs (ID PID STATE AGE CAP RSS IMAGE)
+amber ps                                         list VMs (ID PID STATE AGE CAP RSS
+                                                  [PORTS] IMAGE)
 amber logs <id>                                  stream a detached VM's output
 amber pause <id> | resume <id>                   freeze / unfreeze a running VM in place
 amber rm <id>                                    kill a VM
@@ -265,6 +271,7 @@ crates/
   amber-hvf    Apple Silicon Hypervisor.framework backend + the software GICv2
   amber-kvm    Linux/KVM backend (in-kernel vGICv3, arch timer, PSCI), via kvm-ioctls
   amber-net    host-side network backends behind a NetBackend seam (smoltcp today)
+  amber-proto  the daemon's wire protocol, shared by its clients
   amber-image  OCI pull, layer flatten, squashfs pack, cpio initramfs, build cache
   amber        CLI + amberd control plane (run/exec/template/fork/ps/budget/...)
 ```

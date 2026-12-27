@@ -6,9 +6,9 @@
 //! model amber wants). `RunOneShot` spawns a child and relays its stdin/stdout to
 //! the client; `List`/`Kill`/`Shutdown` manage the fleet.
 
-use crate::proto::{
-    self, read_frame, write_frame, write_reply, Reply, Request, VmInfo, TAG_REPLY, TAG_REQUEST,
-    TAG_STDERR, TAG_STDIN, TAG_STDOUT,
+use amber_proto::{
+    self as proto, read_frame, write_frame, write_reply, Reply, Request, RunOpts, VmInfo,
+    TAG_REPLY, TAG_REQUEST, TAG_STDERR, TAG_STDIN, TAG_STDOUT,
 };
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -153,15 +153,17 @@ fn reserve(
     reg: &Registry,
     counter: &AtomicU64,
     reference: &str,
+    opts: &RunOpts,
 ) -> std::result::Result<(String, Arc<AtomicBool>), (u64, u64, u64)> {
-    // File I/O for the manifest stays outside the lock.
-    let requested = vm_ram_bytes(reference);
+    // File I/O for the manifest stays outside the lock. An explicit cap from the
+    // client wins over the template's, and is what admission counts.
+    let requested = opts.ram_bytes().unwrap_or_else(|| vm_ram_bytes(reference));
     let budget = ram_budget();
 
     let mut g = reg.locked();
     if let Some(budget) = budget {
         let used: u64 = g.values().map(|e| e.info.ram_bytes).sum();
-        if used + requested > budget {
+        if used.saturating_add(requested) > budget {
             return Err((budget, used, requested));
         }
     }
@@ -178,6 +180,7 @@ fn reserve(
                 ram_bytes: requested,
                 rss_bytes: 0,
                 paused: false,
+                ports: opts.ports.clone(),
             },
             kill: kill.clone(),
             control: None,
@@ -215,9 +218,10 @@ fn reserve_with_evict(
     counter: &AtomicU64,
     pool: &Pool,
     reference: &str,
+    opts: &RunOpts,
 ) -> std::result::Result<(String, Arc<AtomicBool>), (u64, u64, u64)> {
     loop {
-        match reserve(reg, counter, reference) {
+        match reserve(reg, counter, reference, opts) {
             Ok(ok) => return Ok(ok),
             Err(budget) => {
                 if !evict_one_pooled(reg, pool) {
@@ -275,7 +279,7 @@ fn spawn_paused(
     template: &str,
     vsock: Option<&str>,
 ) -> io::Result<String> {
-    let (id, kill) = reserve(reg, counter, template)
+    let (id, kill) = reserve(reg, counter, template, &RunOpts::default())
         .map_err(|_| io::Error::other("RAM budget exceeded"))?;
 
     let dir = logs_dir();
@@ -851,11 +855,11 @@ fn handle(
             log::info!("amberd shutting down");
             std::process::exit(0);
         }
-        Request::RunOneShot { reference, argv } => {
-            run_one_shot(stream, reg, counter, pool, reference, argv)?;
+        Request::RunOneShot { reference, argv, opts } => {
+            run_one_shot(stream, reg, counter, pool, reference, argv, opts)?;
         }
-        Request::RunDetached { reference, argv } => {
-            start_detached(stream, reg, counter, pool, reference, argv)?;
+        Request::RunDetached { reference, argv, opts } => {
+            start_detached(stream, reg, counter, pool, reference, argv, opts)?;
         }
         Request::Logs { id } => {
             stream_logs(stream, &id)?;
@@ -868,6 +872,41 @@ fn logs_dir() -> std::path::PathBuf {
     crate::cache_dir().join("logs")
 }
 
+/// The first requested host port that cannot be bound, if any.
+///
+/// The VM binds these itself, and a failure there only reaches its log, after the
+/// client has been told the VM started. This check is advisory: another process
+/// can still take the port before the VM does.
+pub fn busy_port(opts: &RunOpts) -> Option<String> {
+    opts.ports.iter().find_map(|p| {
+        let e = std::net::TcpListener::bind(("0.0.0.0", p.host)).err()?;
+        Some(format!("host port {} is not available: {e}", p.host))
+    })
+}
+
+/// Like [`busy_port`], but also refuses a port promised to a VM that is still
+/// booting and has not bound it yet.
+fn port_conflict(reg: &Registry, opts: &RunOpts) -> Option<String> {
+    let promised = opts.ports.iter().find_map(|p| {
+        let g = reg.locked();
+        let owner = g.values().find(|e| e.info.ports.iter().any(|q| q.host == p.host))?;
+        Some(format!("host port {} is in use by {}", p.host, owner.info.id))
+    });
+    promised.or_else(|| busy_port(opts))
+}
+
+/// The worker process for one VM: this binary's internal subcommand, with the
+/// VM's own options on top of the daemon's environment.
+fn vm_command(reference: &str, argv: &[String], opts: &RunOpts) -> io::Result<Command> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("__vm").arg(reference);
+    if !argv.is_empty() {
+        cmd.arg("--").args(argv);
+    }
+    cmd.envs(opts.env());
+    Ok(cmd)
+}
+
 /// Start a VM that keeps running after the client leaves; its stdout/stderr go to
 /// `amber-cache/logs/<id>.log`. Replies with the id immediately.
 fn start_detached(
@@ -877,8 +916,12 @@ fn start_detached(
     pool: Pool,
     reference: String,
     argv: Vec<String>,
+    opts: RunOpts,
 ) -> io::Result<()> {
-    let (id, kill) = match reserve_with_evict(&reg, &counter, &pool, &reference) {
+    if let Some(message) = port_conflict(&reg, &opts) {
+        return write_reply(&mut stream, &Reply::Error { message });
+    }
+    let (id, kill) = match reserve_with_evict(&reg, &counter, &pool, &reference, &opts) {
         Ok(x) => x,
         Err((budget, used, requested)) => {
             write_reply(&mut stream, &Reply::BudgetExceeded { budget, used, requested })?;
@@ -891,13 +934,7 @@ fn start_detached(
     let out = std::fs::File::create(dir.join(format!("{id}.log")))?;
     let err = out.try_clone()?;
 
-    let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("__vm").arg(&reference);
-    if !argv.is_empty() {
-        cmd.arg("--");
-        cmd.args(&argv);
-    }
+    let mut cmd = vm_command(&reference, &argv, &opts)?;
     cmd.stdin(Stdio::null()).stdout(out).stderr(err);
     let (ctl_host, ctl_child) = match attach_control(&mut cmd) {
         Ok(p) => p,
@@ -948,8 +985,12 @@ fn run_one_shot(
     pool: Pool,
     reference: String,
     argv: Vec<String>,
+    opts: RunOpts,
 ) -> io::Result<()> {
-    let (id, kill) = match reserve_with_evict(&reg, &counter, &pool, &reference) {
+    if let Some(message) = port_conflict(&reg, &opts) {
+        return write_reply(&mut stream, &Reply::Error { message });
+    }
+    let (id, kill) = match reserve_with_evict(&reg, &counter, &pool, &reference, &opts) {
         Ok(x) => x,
         Err((budget, used, requested)) => {
             write_reply(&mut stream, &Reply::BudgetExceeded { budget, used, requested })?;
@@ -958,13 +999,7 @@ fn run_one_shot(
     };
 
     // Spawn the per-VM worker process (same binary, internal subcommand).
-    let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("__vm").arg(&reference);
-    if !argv.is_empty() {
-        cmd.arg("--");
-        cmd.args(&argv);
-    }
+    let mut cmd = vm_command(&reference, &argv, &opts)?;
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     let (ctl_host, ctl_child) = match attach_control(&mut cmd) {
@@ -1086,8 +1121,12 @@ fn request(req: &Request) -> io::Result<Reply> {
 
 /// Run via the daemon: forward our stdin, stream the guest's stdout to ours,
 /// return the exit code.
-pub fn run_client(reference: &str, argv: &[String]) -> io::Result<i32> {
-    stream_client(&Request::RunOneShot { reference: reference.to_string(), argv: argv.to_vec() })
+pub fn run_client(reference: &str, argv: &[String], opts: RunOpts) -> io::Result<i32> {
+    stream_client(&Request::RunOneShot {
+        reference: reference.to_string(),
+        argv: argv.to_vec(),
+        opts,
+    })
 }
 
 /// Fork interactively from a template: stream the resumed guest's console.
@@ -1204,8 +1243,12 @@ fn stream_client(req: &Request) -> io::Result<i32> {
 }
 
 /// Start a detached VM; returns its id.
-pub fn run_detached(reference: &str, argv: &[String]) -> io::Result<String> {
-    match request(&Request::RunDetached { reference: reference.to_string(), argv: argv.to_vec() })? {
+pub fn run_detached(reference: &str, argv: &[String], opts: RunOpts) -> io::Result<String> {
+    match request(&Request::RunDetached {
+        reference: reference.to_string(),
+        argv: argv.to_vec(),
+        opts,
+    })? {
         Reply::Started { id, .. } => Ok(id),
         Reply::BudgetExceeded { budget, used, requested } => {
             Err(io::Error::other(budget_msg(budget, used, requested)))
@@ -1328,6 +1371,7 @@ mod tests {
                 ram_bytes: 0,
                 rss_bytes: 0,
                 paused: false,
+                ports: Vec::new(),
             },
             kill: Arc::new(AtomicBool::new(false)),
             control: None,
@@ -1335,6 +1379,41 @@ mod tests {
             stdin: None,
             vsock: None,
         }
+    }
+
+    #[test]
+    fn a_vm_command_carries_its_options() {
+        let opts = RunOpts { no_net: true, ..Default::default() };
+        let cmd = vm_command("alpine:3", &["true".to_string()], &opts).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["__vm", "alpine:3", "--", "true"]);
+        assert!(cmd.get_envs().any(|(k, v)| k == "AMBER_NET" && v == Some("none".as_ref())));
+    }
+
+    #[test]
+    fn an_explicit_ram_cap_is_what_admission_counts() {
+        let reg: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let opts = RunOpts { ram_mib: Some(64), ..Default::default() };
+        let (id, _) = reserve(&reg, &AtomicU64::new(0), "alpine:3", &opts).unwrap();
+        assert_eq!(reg.locked()[&id].info.ram_bytes, 64 << 20);
+    }
+
+    #[test]
+    fn a_taken_host_port_is_reported() {
+        assert_eq!(busy_port(&RunOpts::default()), None);
+        let held = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let host = held.local_addr().unwrap().port();
+        let opts = RunOpts { ports: vec![proto::PortMap { host, guest: 80 }], ..Default::default() };
+        assert!(busy_port(&opts).unwrap().contains(&host.to_string()));
+    }
+
+    #[test]
+    fn a_port_promised_to_a_booting_vm_is_taken() {
+        let reg: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let opts = RunOpts { ports: vec!["8080:80".parse().unwrap()], ..Default::default() };
+        let (id, _) = reserve(&reg, &AtomicU64::new(0), "alpine:3", &opts).unwrap();
+        let again = RunOpts { ports: vec!["8080:443".parse().unwrap()], ..Default::default() };
+        assert!(port_conflict(&reg, &again).unwrap().contains(&id));
     }
 
     #[test]
