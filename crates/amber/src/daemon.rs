@@ -214,14 +214,17 @@ fn rss_bytes(pid: u32) -> u64 {
     if pid == 0 {
         return 0;
     }
-    Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|kb| kb * 1024)
-        .unwrap_or(0)
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let got = unsafe {
+        let buf = (&mut info as *mut libc::proc_taskinfo).cast();
+        libc::proc_pidinfo(pid as i32, libc::PROC_PIDTASKINFO, 0, buf, size)
+    };
+    if got == size {
+        info.pti_resident_size
+    } else {
+        0
+    }
 }
 
 // On Linux, read `/proc/<pid>/statm` directly instead of forking `ps` per VM —
@@ -1684,6 +1687,15 @@ mod tests {
             assert!(len > 0 && len <= max, "{} is {len} bytes", path.display());
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn rss_is_read_for_live_processes_only() {
+        assert!(rss_bytes(std::process::id()) > 1 << 20);
+        assert_eq!(rss_bytes(0), 0);
+        let mut gone = Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        assert_eq!(rss_bytes(gone.id()), 0);
     }
 
     #[test]
