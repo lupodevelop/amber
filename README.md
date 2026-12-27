@@ -146,7 +146,7 @@ amber restore <snapshot-dir>                      resume a snapshot mid-executio
 amber up | down                                  start / stop the amberd daemon
 amber ps                                         list VMs (ID PID STATE AGE CAP RSS
                                                   [PORTS] IMAGE)
-amber logs <id>                                  stream a detached VM's output
+amber logs [-f] <id>                             print a detached VM's output (-f follows)
 amber pause <id> | resume <id>                   freeze / unfreeze a running VM in place
 amber rm <id>                                    kill a VM
 amber budget                                     fleet RAM: budget, reserved, real, host

@@ -92,7 +92,7 @@ usage: amber <command> [args]
     up | down                               start / stop the amberd daemon
     ps                                      list VMs (ID PID STATE AGE CAP RSS
                                             [PORTS] IMAGE)
-    logs <id>                               stream a VM's output
+    logs [-f] <id>                          print a VM's output (-f: follow)
     pause <id> | resume <id>                freeze / unfreeze a running VM
     rm <id>                                 kill a VM
     budget                                  fleet RAM: budget / reserved / real / host
@@ -286,11 +286,13 @@ fn cmd_budget() -> ExitCode {
 }
 
 fn cmd_logs(args: &[String]) -> ExitCode {
-    let Some(id) = args.get(2) else {
-        eprintln!("usage: amber logs <id>");
+    let follow = args.iter().any(|a| a == "-f" || a == "--follow");
+    let Some(id) = args.iter().skip(2).find(|a| !a.starts_with('-')) else {
+        eprintln!("usage: amber logs [-f] <id>");
         return ExitCode::FAILURE;
     };
-    match daemon::logs(id) {
+    let result = if follow { daemon::logs_follow(id) } else { daemon::logs(id) };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("logs failed: {e}");

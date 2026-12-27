@@ -39,6 +39,106 @@ struct VmEntry {
     /// Host-side vsock UDS base for this worker, if it has one (all restored
     /// forks do). A host peer connects it and sends `CONNECT <port>\n`.
     vsock: Option<String>,
+    /// The console of a detached VM, which clients can attach to. `None` for VMs
+    /// whose output goes straight to one client or to a file.
+    console: Option<Arc<Console>>,
+}
+
+/// A detached VM's console, shared between the thread that reads it and the
+/// clients attached to it.
+struct Console {
+    log: std::path::PathBuf,
+    /// Attached clients; `None` once the VM has closed its console. The lock also
+    /// covers writes to the log, so a client gets each byte exactly once, either
+    /// in the backlog or live.
+    watchers: Mutex<Option<Vec<Arc<UnixStream>>>>,
+    /// The guest's input. Concurrent typists interleave.
+    keys: Mutex<std::process::ChildStdin>,
+}
+
+/// Longest an attached client may leave its socket full. Past that it is dropped,
+/// because the guest's console waits while the write does.
+const WATCHER_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Largest a VM's log grows before it rolls over to `<id>.log.1`, so one VM keeps
+/// at most two of these on disk.
+const LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+impl Console {
+    /// Copy the guest's output to the log and to every attached client until the
+    /// VM closes it, then hang up on the clients.
+    fn pump(&self, mut out: impl Read, mut log: std::fs::File, log_max: u64) {
+        let mut written = 0u64;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = match out.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let mut watchers = self.watchers.locked();
+            if written + n as u64 > log_max {
+                let fresh = std::fs::rename(&self.log, self.log.with_extension("log.1"))
+                    .and_then(|()| std::fs::File::create(&self.log));
+                match fresh {
+                    Ok(f) => {
+                        log = f;
+                        written = 0;
+                    }
+                    Err(e) => log::warn!("{}: log rotation failed: {e}", self.log.display()),
+                }
+            }
+            if let Err(e) = log.write_all(&buf[..n]) {
+                log::warn!("{}: log write failed: {e}", self.log.display());
+            }
+            written += n as u64;
+            if let Some(live) = watchers.as_mut() {
+                live.retain(|w| {
+                    let sent = write_frame(&mut &**w, TAG_STDOUT, &buf[..n]).is_ok();
+                    if !sent {
+                        let _ = w.shutdown(Shutdown::Both);
+                    }
+                    sent
+                });
+            }
+        }
+        for w in self.watchers.locked().take().into_iter().flatten() {
+            let _ = w.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Serve one attached client until it leaves or the VM closes its console.
+    fn attach(&self, client: UnixStream) -> io::Result<()> {
+        let client = Arc::new(client);
+        client.set_write_timeout(Some(WATCHER_TIMEOUT))?;
+        {
+            let mut watchers = self.watchers.locked();
+            let backlog = std::fs::read(&self.log).unwrap_or_default();
+            if !backlog.is_empty() {
+                write_frame(&mut &*client, TAG_STDOUT, &backlog)?;
+            }
+            match watchers.as_mut() {
+                Some(live) => live.push(client.clone()),
+                None => return Ok(()),
+            }
+        }
+        let typed = self.relay_keys(&client);
+        if let Some(live) = self.watchers.locked().as_mut() {
+            live.retain(|w| !Arc::ptr_eq(w, &client));
+        }
+        typed
+    }
+
+    fn relay_keys(&self, mut client: &UnixStream) -> io::Result<()> {
+        while let Some((tag, payload)) = read_frame(&mut client)? {
+            if tag == TAG_STDIN {
+                let mut keys = self.keys.locked();
+                keys.write_all(&payload).and_then(|()| keys.flush())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Lock a Mutex, recovering from poison instead of propagating the panic. A
@@ -187,6 +287,7 @@ fn reserve(
             stdout: None,
             stdin: None,
             vsock: None,
+            console: None,
         },
     );
     Ok((id, kill))
@@ -864,6 +965,15 @@ fn handle(
         Request::Logs { id } => {
             stream_logs(stream, &id)?;
         }
+        Request::Attach { id } => {
+            let console = reg.locked().get(&id).map(|e| e.console.clone());
+            let message = match console {
+                Some(Some(console)) => return console.attach(stream),
+                Some(None) => format!("{id} was not started with 'run -d', so it has no console to attach to"),
+                None => format!("no such vm: {id}"),
+            };
+            write_reply(&mut stream, &Reply::Error { message })?;
+        }
     }
     Ok(())
 }
@@ -931,11 +1041,12 @@ fn start_detached(
 
     let dir = logs_dir();
     std::fs::create_dir_all(&dir)?;
-    let out = std::fs::File::create(dir.join(format!("{id}.log")))?;
-    let err = out.try_clone()?;
+    let log_path = dir.join(format!("{id}.log"));
+    let log = std::fs::File::create(&log_path)?;
+    let err = log.try_clone()?;
 
     let mut cmd = vm_command(&reference, &argv, &opts)?;
-    cmd.stdin(Stdio::null()).stdout(out).stderr(err);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(err);
     let (ctl_host, ctl_child) = match attach_control(&mut cmd) {
         Ok(p) => p,
         Err(e) => {
@@ -952,6 +1063,17 @@ fn start_detached(
     };
     drop(ctl_child); // only the child holds its end now
     set_runtime(&reg, &id, child.id(), ctl_host);
+    if let (Some(out), Some(keys)) = (child.stdout.take(), child.stdin.take()) {
+        let console = Arc::new(Console {
+            log: log_path,
+            watchers: Mutex::new(Some(Vec::new())),
+            keys: Mutex::new(keys),
+        });
+        if let Some(e) = reg.locked().get_mut(&id) {
+            e.console = Some(console.clone());
+        }
+        thread::spawn(move || console.pump(out, log, LOG_MAX_BYTES));
+    }
 
     // Background supervisor: reap on exit or kill, then deregister.
     let reg2 = reg.clone();
@@ -1289,6 +1411,28 @@ fn budget_msg(budget: u64, used: u64, requested: u64) -> String {
     )
 }
 
+/// Follow a VM's console, from its backlog until it exits.
+pub fn logs_follow(id: &str) -> io::Result<()> {
+    let mut s = connect().ok_or_else(|| io::Error::other("no amberd"))?;
+    proto::write_request(&mut s, &Request::Attach { id: id.to_string() })?;
+    let mut out = io::stdout();
+    while let Some((tag, payload)) = read_frame(&mut s)? {
+        match tag {
+            TAG_STDOUT => {
+                out.write_all(&payload)?;
+                out.flush()?;
+            }
+            TAG_REPLY => {
+                if let Ok(Reply::Error { message }) = serde_json::from_slice(&payload) {
+                    return Err(io::Error::other(message));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Print a VM's captured log to our stdout.
 pub fn logs(id: &str) -> io::Result<()> {
     let mut s = connect().ok_or_else(|| io::Error::other("no amberd"))?;
@@ -1378,6 +1522,7 @@ mod tests {
             stdout: None,
             stdin: None,
             vsock: None,
+            console: None,
         }
     }
 
@@ -1414,6 +1559,131 @@ mod tests {
         let (id, _) = reserve(&reg, &AtomicU64::new(0), "alpine:3", &opts).unwrap();
         let again = RunOpts { ports: vec!["8080:443".parse().unwrap()], ..Default::default() };
         assert!(port_conflict(&reg, &again).unwrap().contains(&id));
+    }
+
+    /// A console whose guest is `cat`: it prints back whatever is typed.
+    fn echo_console(name: &str) -> (Arc<Console>, std::process::ChildStdout, std::fs::File) {
+        let mut cat =
+            Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let log = std::env::temp_dir().join(format!("amber-console-{}-{name}.log", std::process::id()));
+        let file = std::fs::File::create(&log).unwrap();
+        let console = Arc::new(Console {
+            log,
+            watchers: Mutex::new(Some(Vec::new())),
+            keys: Mutex::new(cat.stdin.take().unwrap()),
+        });
+        let out = cat.stdout.take().unwrap();
+        thread::spawn(move || cat.wait());
+        (console, out, file)
+    }
+
+    /// Attach a client; the returned end is the client's.
+    fn attach_to(console: &Arc<Console>) -> UnixStream {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let console = console.clone();
+        thread::spawn(move || console.attach(theirs));
+        ours
+    }
+
+    fn wait_for_watchers(console: &Console, n: usize) {
+        for _ in 0..1000 {
+            if console.watchers.locked().as_ref().map(Vec::len) == Some(n) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("never reached {n} watchers");
+    }
+
+    /// Everything the client is sent until the daemon hangs up.
+    fn read_to_hangup(mut client: UnixStream) -> Vec<u8> {
+        let mut all = Vec::new();
+        while let Some((tag, payload)) = read_frame(&mut client).unwrap() {
+            assert_eq!(tag, TAG_STDOUT);
+            all.extend(payload);
+        }
+        all
+    }
+
+    #[test]
+    fn attached_clients_type_and_see_the_same_console() {
+        let (console, out, log) = echo_console("echo");
+        let pump = thread::spawn({
+            let console = console.clone();
+            move || console.pump(out, log, LOG_MAX_BYTES)
+        });
+        let mut a = attach_to(&console);
+        let b = attach_to(&console);
+        wait_for_watchers(&console, 2);
+        write_frame(&mut a, TAG_STDIN, b"hello").unwrap();
+        for client in [&a, &b] {
+            assert_eq!(read_frame(&mut &*client).unwrap(), Some((TAG_STDOUT, b"hello".to_vec())));
+        }
+        drop(b);
+        wait_for_watchers(&console, 1);
+        drop(a);
+        wait_for_watchers(&console, 0);
+        let _ = std::fs::remove_file(&console.log);
+        drop(console);
+        drop(pump);
+    }
+
+    #[test]
+    fn a_client_gets_every_byte_once_and_is_hung_up_on_when_the_vm_exits() {
+        let (console, _cat, log) = echo_console("once");
+        let (mut guest, out) = UnixStream::pair().unwrap();
+        let pump = thread::spawn({
+            let console = console.clone();
+            move || console.pump(out, log, LOG_MAX_BYTES)
+        });
+        let sent: Vec<u8> = (0..200_000u32).flat_map(u32::to_le_bytes).collect();
+        let (early, late) = sent.split_at(sent.len() / 2);
+        guest.write_all(early).unwrap();
+        // Attach while output is flowing, so the backlog and the live part meet.
+        let client = attach_to(&console);
+        let reader = thread::spawn(move || read_to_hangup(client));
+        wait_for_watchers(&console, 1);
+        guest.write_all(late).unwrap();
+        drop(guest);
+        pump.join().unwrap();
+        assert!(reader.join().unwrap() == sent, "bytes were lost, repeated or reordered");
+        // Attaching after the exit still shows the log, and does not hang.
+        assert!(read_to_hangup(attach_to(&console)) == sent);
+        let _ = std::fs::remove_file(&console.log);
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_does_not_stall_the_guest() {
+        let (console, _cat, log) = echo_console("stuck");
+        let (mut guest, out) = UnixStream::pair().unwrap();
+        let _stuck = attach_to(&console);
+        wait_for_watchers(&console, 1);
+        let done = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let console = console.clone();
+            thread::spawn(move || {
+                console.pump(out, log, LOG_MAX_BYTES);
+                let _ = tx.send(());
+            });
+            rx
+        };
+        thread::spawn(move || guest.write_all(&vec![b'x'; 2 << 20]));
+        assert!(done.recv_timeout(WATCHER_TIMEOUT * 5).is_ok(), "the guest's console is stuck");
+        let _ = std::fs::remove_file(&console.log);
+    }
+
+    #[test]
+    fn a_vm_log_rolls_over_instead_of_growing() {
+        let (console, _cat, log) = echo_console("roll");
+        let max = 64 * 1024;
+        console.pump(io::repeat(b'x').take(10 * max), log, max);
+        let old = console.log.with_extension("log.1");
+        for path in [&console.log, &old] {
+            let len = std::fs::metadata(path).unwrap().len();
+            assert!(len > 0 && len <= max, "{} is {len} bytes", path.display());
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

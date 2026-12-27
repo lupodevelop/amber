@@ -49,8 +49,12 @@ pub enum Request {
         #[serde(default)]
         opts: RunOpts,
     },
-    /// Stream a VM's captured log.
+    /// Send a VM's captured log so far, then close. One-shot, for `amber logs`.
     Logs { id: String },
+    /// Attach to a detached VM's console: the backlog, then every byte as it is
+    /// printed, until the VM exits or the client leaves. `TAG_STDIN` frames from
+    /// the client are typed into the guest.
+    Attach { id: String },
     /// List live VMs.
     List,
     /// Report the fleet RAM budget and usage.
