@@ -38,6 +38,13 @@ const BUF_ALLOC: u32 = 256 * 1024;
 /// descriptors) is a hostile attempt to make the host allocate gigabytes, so we
 /// drop it rather than reassemble.
 const MAX_PACKET: usize = HDR_LEN + BUF_ALLOC as usize;
+/// Replies to guest packets held while the guest posts no rx buffer. Past this,
+/// further replies are dropped: a driver never has this many outstanding.
+const MAX_REPLIES: usize = if cfg!(kani) { 1 } else { 1024 };
+/// Data packets one connection may queue per pump. The guest's credit alone is no
+/// bound (it can advertise 4 GiB), and a per-connection cap keeps one busy stream
+/// from starving the others.
+const MAX_RW_BURST: usize = 256;
 /// A nominal RW payload cap used by tests. At run time the payload is instead
 /// sized to the guest's actual posted rx buffer (see `poll_rx`/`pump`), which on
 /// Linux is under a page once skb overhead is accounted for.
@@ -201,6 +208,13 @@ impl VsockDevice {
         self.rx.push_back(p);
     }
 
+    /// Answer a guest packet, unless too many answers are already waiting.
+    fn reply(&mut self, guest_port: u32, host_port: u32, op: u16, fwd_cnt: u32) {
+        if self.rx.len() < MAX_REPLIES {
+            self.send(guest_port, host_port, op, fwd_cnt, &[]);
+        }
+    }
+
     fn find(&mut self, guest_port: u32, host_port: u32) -> Option<usize> {
         self.conns.iter().position(|c| c.guest_port == guest_port && c.host_port == host_port)
     }
@@ -231,6 +245,9 @@ impl VsockDevice {
         }
 
         match op {
+            // With no room for the answer, dialing would leave a connection open on
+            // the host that the guest never learns about.
+            OP_REQUEST if self.rx.len() >= MAX_REPLIES => {}
             OP_REQUEST => {
                 // Guest dials host port `hp`.
                 log::debug!("vsock: guest dials host port {hp} (guest port {gp})");
@@ -249,9 +266,9 @@ impl VsockDevice {
                             up: true,
                             host_done: false,
                         });
-                        self.send(gp, hp, OP_RESPONSE, 0, &[]);
+                        self.reply(gp, hp, OP_RESPONSE, 0);
                     }
-                    None => self.send(gp, hp, OP_RST, 0, &[]),
+                    None => self.reply(gp, hp, OP_RST, 0),
                 }
             }
             OP_RESPONSE => {
@@ -268,7 +285,7 @@ impl VsockDevice {
                     if self.conns[i].to_host.len() + payload.len() > BUF_ALLOC as usize {
                         self.conns[i].up = false;
                         self.conns[i].host_done = true;
-                        self.send(gp, hp, OP_RST, 0, &[]);
+                        self.reply(gp, hp, OP_RST, 0);
                     } else {
                         self.conns[i].to_host.extend(payload);
                     }
@@ -276,7 +293,7 @@ impl VsockDevice {
             }
             OP_CREDIT_REQUEST => {
                 let fwd = self.find(gp, hp).map(|i| self.conns[i].fwd_cnt).unwrap_or(0);
-                self.send(gp, hp, OP_CREDIT_UPDATE, fwd, &[]);
+                self.reply(gp, hp, OP_CREDIT_UPDATE, fwd);
             }
             OP_CREDIT_UPDATE => {} // window already refreshed above
             OP_SHUTDOWN | OP_RST => {
@@ -350,7 +367,7 @@ impl VsockDevice {
             // Host→guest bytes, bounded by the guest's credit window and the rx
             // buffer it posted (max_payload).
             if self.conns[idx].up {
-                loop {
+                for _ in 0..MAX_RW_BURST {
                     let window = self.conns[idx].guest_window() as usize;
                     let take = window.min(max_payload);
                     if take == 0 {
@@ -719,6 +736,79 @@ mod tests {
     }
 
     #[test]
+    fn unread_replies_are_capped() {
+        let mut dev = null_dev();
+        for op in [OP_CREDIT_REQUEST, OP_REQUEST] {
+            for _ in 0..2 * MAX_REPLIES {
+                dev.on_guest_packet(&guest_pkt(40000, 1024, op, 0, b""));
+            }
+            assert_eq!(dev.rx.len(), MAX_REPLIES);
+        }
+    }
+
+    #[test]
+    fn resets_for_a_flooded_connection_are_capped() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut dev =
+            VsockDevice::new(3, Box::new(TestBackend { dialed: Some(a), incoming: VecDeque::new() }));
+        dev.on_guest_packet(&guest_pkt(40000, 1024, OP_REQUEST, 0, b""));
+        dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, &vec![0; BUF_ALLOC as usize]));
+        for _ in 0..2 * MAX_REPLIES {
+            dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, b"x"));
+        }
+        assert_eq!(dev.rx.len(), MAX_REPLIES);
+    }
+
+    /// A full reply queue must not cost data, nor open a connection the guest would
+    /// never hear about.
+    #[test]
+    fn a_full_reply_queue_keeps_data_and_opens_nothing() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let (spare, _c) = UnixStream::pair().unwrap();
+        let mut dev =
+            VsockDevice::new(3, Box::new(TestBackend { dialed: Some(a), incoming: VecDeque::new() }));
+        dev.on_guest_packet(&guest_pkt(40000, 1024, OP_REQUEST, 0, b""));
+        dev.backend = Box::new(TestBackend { dialed: Some(spare), incoming: VecDeque::new() });
+        for _ in 0..MAX_REPLIES {
+            dev.on_guest_packet(&guest_pkt(40000, 1024, OP_CREDIT_REQUEST, 0, b""));
+        }
+
+        dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, b"ping"));
+        dev.on_guest_packet(&guest_pkt(40001, 1024, OP_REQUEST, 0, b""));
+        assert_eq!(dev.conns.len(), 1);
+        assert_eq!(dev.conns[0].to_host, b"ping");
+    }
+
+    /// Whatever credit the guest claims, one pump queues a bounded burst per
+    /// connection. The rest waits in the socket and arrives later, in order.
+    #[test]
+    fn a_pump_queues_a_bounded_burst_per_connection() {
+        let sent: Vec<u8> = (0..3 * MAX_RW_BURST).map(|i| i as u8).collect();
+        let mut dev = null_dev();
+        let mut peers = Vec::new();
+        for gp in [40000, 40001] {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            b.write_all(&sent).unwrap();
+            peers.push(b);
+            dev.backend = Box::new(TestBackend { dialed: Some(a), incoming: VecDeque::new() });
+            let mut req = guest_pkt(gp, 1024, OP_REQUEST, 0, b"");
+            req[36..40].copy_from_slice(&u32::MAX.to_le_bytes()); // buf_alloc
+            dev.on_guest_packet(&req);
+        }
+        dev.rx.clear();
+
+        let mut received = [Vec::new(), Vec::new()];
+        for _ in 0..3 {
+            dev.pump(1);
+            assert_eq!(dev.rx.len(), 2 * MAX_RW_BURST);
+            for p in dev.rx.drain(..) {
+                received[(hdr(&p).0 - 40000) as usize].extend_from_slice(&p[HDR_LEN..]);
+            }
+        }
+        assert_eq!(received, [sent.clone(), sent]);
+    }
+
+    #[test]
     fn short_packets_are_ignored_not_panicked() {
         let mut dev = null_dev();
         for n in 0..HDR_LEN {
@@ -811,6 +901,20 @@ mod proofs {
         assert!(dev.rx.len() <= 1);
         assert!(dev.rx.front().is_none_or(|p| p.len() == HDR_LEN));
         assert!(dev.conns.is_empty());
+    }
+
+    /// No packet can grow a full reply queue. Together with the bound of one reply
+    /// per packet, the queue never exceeds its cap.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_full_reply_queue_does_not_grow() {
+        let mut dev = std::mem::ManuallyDrop::new(VsockDevice::new(3, Box::new(Refuse)));
+        for _ in 0..MAX_REPLIES {
+            dev.rx.push_back(Vec::new());
+        }
+        let packet: [u8; HDR_LEN] = kani::any();
+        dev.on_guest_packet(&packet);
+        assert_eq!(dev.rx.len(), MAX_REPLIES);
     }
 
     /// Sending a full window never puts more in flight than the guest advertised,
