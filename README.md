@@ -87,7 +87,7 @@ cargo build --release
 codesign --entitlements amber.entitlements -s - target/release/amber
 ```
 
-On **arm64 Linux** there is no codesigning: `cargo build --release -p amber`
+On **arm64 Linux** there is no codesigning: `cargo build --release -p ambervm`
 links the KVM backend, and the host needs `/dev/kvm` (your user in the `kvm`
 group). `make check-linux` builds, lints, tests, and runs the lockdown probe in an
 arm64 Linux container, so the Linux paths can be checked from a Mac.

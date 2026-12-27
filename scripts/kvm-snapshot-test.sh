@@ -22,7 +22,7 @@ command -v docker >/dev/null || { echo "need docker"; exit 1; }
 echo "==> building amber (linux) + snapshot e2e initramfs"
 docker run --rm -v "$ROOT:/work" -v "$WORK:/out" -w /work rust:bookworm bash -euc '
   apt-get update -qq >/dev/null && apt-get install -y -qq cpio gzip >/dev/null
-  CARGO_TARGET_DIR=/work/target-linux cargo build --release -p amber 2>&1 | grep -E "^error|Finished" | tail -1
+  CARGO_TARGET_DIR=/work/target-linux cargo build --release -p ambervm 2>&1 | grep -E "^error|Finished" | tail -1
   AMBER=/work/target-linux/release/amber
 
   # inner guest: print PRE, then block on stdin (like the exec agent). The

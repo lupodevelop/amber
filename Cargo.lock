@@ -18,23 +18,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "amber"
-version = "0.2.0"
-dependencies = [
- "amber-core",
- "amber-hvf",
- "amber-image",
- "amber-kvm",
- "amber-net",
- "env_logger",
- "libc",
- "log",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
 name = "amber-core"
 version = "0.2.0"
 dependencies = [
@@ -86,6 +69,23 @@ dependencies = [
  "amber-core",
  "log",
  "smoltcp",
+]
+
+[[package]]
+name = "ambervm"
+version = "0.2.0"
+dependencies = [
+ "amber-core",
+ "amber-hvf",
+ "amber-image",
+ "amber-kvm",
+ "amber-net",
+ "env_logger",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
