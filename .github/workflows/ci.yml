@@ -36,7 +36,8 @@ jobs:
   # Bounded model checking of the code that handles guest-controlled input.
   proofs:
     name: formal proofs (Kani)
-    runs-on: ubuntu-latest
+    # amber-hvf only compiles on macOS.
+    runs-on: macos-latest
     env:
       KANI_VERSION: 0.69.0
     steps:
