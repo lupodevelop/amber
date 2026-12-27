@@ -44,6 +44,9 @@ mod smoltcp_backend {
     /// hostile guest can't exhaust host RAM/fds.
     const MAX_FLOWS: usize = 256;
     const MAX_PENDING_DNS: usize = 256;
+    /// Frames held in each direction. A guest that sends without posting receive
+    /// buffers fills the outgoing side first, then its own frames are dropped.
+    const MAX_FRAMES: usize = 1024;
 
     /// Whether the guest is forbidden from dialing `ip`. Loopback, link-local
     /// (cloud metadata), and the unspecified/broadcast/documentation ranges are
@@ -76,12 +79,16 @@ mod smoltcp_backend {
     impl Device for Bridge {
         type RxToken<'a> = RxTok;
         type TxToken<'a> = TxTok;
-        fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok)> {
+        fn receive(&mut self, t: Instant) -> Option<(RxTok, TxTok)> {
+            // Handling a frame may produce a reply, so it waits until there is room.
+            let tx = self.transmit(t)?;
             let frame = self.rx.lock().unwrap().pop_front()?;
-            Some((RxTok(frame), TxTok(self.tx.clone())))
+            Some((RxTok(frame), tx))
         }
         fn transmit(&mut self, _t: Instant) -> Option<TxTok> {
-            Some(TxTok(self.tx.clone()))
+            // None makes smoltcp hold its data back, so nothing is lost when full.
+            let room = self.tx.lock().unwrap().len() < MAX_FRAMES;
+            room.then(|| TxTok(self.tx.clone()))
         }
         fn capabilities(&self) -> DeviceCapabilities {
             let mut c = DeviceCapabilities::default();
@@ -498,6 +505,10 @@ mod smoltcp_backend {
 
     impl NetBackend for SmoltcpBackend {
         fn send(&mut self, frame: &[u8]) {
+            // Drop like a full network card would: the guest's TCP retransmits.
+            if self.device.rx.lock().unwrap().len() >= MAX_FRAMES {
+                return;
+            }
             self.maybe_open_flow(frame);
             let mut f = frame.to_vec();
             self.dnat_in(&mut f);
@@ -535,7 +546,9 @@ mod smoltcp_backend {
     mod tests {
         use super::*;
         use smoltcp::phy::ChecksumCapabilities;
-        use smoltcp::wire::{Ipv4Repr, TcpControl, TcpRepr, TcpSeqNumber};
+        use smoltcp::wire::{
+            ArpOperation, ArpPacket, ArpRepr, Ipv4Repr, TcpControl, TcpRepr, TcpSeqNumber,
+        };
 
         #[test]
         fn egress_policy_blocks_host_and_internal_targets() {
@@ -609,6 +622,44 @@ mod smoltcp_backend {
             let dst = IpAddress::Ipv4(ip.dst_addr());
             let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
             tcp.verify_checksum(&src, &dst)
+        }
+
+        fn arp_request() -> Vec<u8> {
+            let guest_mac = EthernetAddress([2, 0, 0, 0, 0, 9]);
+            let arp = ArpRepr::EthernetIpv4 {
+                operation: ArpOperation::Request,
+                source_hardware_addr: guest_mac,
+                source_protocol_addr: GUEST,
+                target_hardware_addr: EthernetAddress([0; 6]),
+                target_protocol_addr: GATEWAY,
+            };
+            let mut buf = vec![0u8; 14 + arp.buffer_len()];
+            let mut eth = EthernetFrame::new_unchecked(&mut buf);
+            eth.set_src_addr(guest_mac);
+            eth.set_dst_addr(EthernetAddress::BROADCAST);
+            eth.set_ethertype(EthernetProtocol::Arp);
+            arp.emit(&mut ArpPacket::new_unchecked(eth.payload_mut()));
+            buf
+        }
+
+        /// Every request earns a reply, and the guest reads none of them. Both queues
+        /// stop at their cap, and the link works again once the guest reads.
+        #[test]
+        fn a_guest_that_never_reads_cannot_grow_the_queues() {
+            let mut net = SmoltcpBackend::new();
+            let queued = |net: &SmoltcpBackend| {
+                (net.device.tx.lock().unwrap().len(), net.device.rx.lock().unwrap().len())
+            };
+            for _ in 0..3 * MAX_FRAMES {
+                net.send(&arp_request());
+            }
+            assert_eq!(queued(&net), (MAX_FRAMES, MAX_FRAMES));
+
+            // Requests already accepted are still answered.
+            assert_eq!(std::iter::from_fn(|| net.poll()).count(), 2 * MAX_FRAMES);
+            assert_eq!(queued(&net), (0, 0));
+            net.send(&arp_request());
+            assert!(net.poll().is_some());
         }
 
         /// A guest that reads slower than the host sends keeps the send buffer
