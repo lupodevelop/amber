@@ -131,15 +131,21 @@ amber down                            # stop the daemon (reaps all VMs)
 ## Commands
 
 ```text
-amber run [-d] <image|template> [-- <argv>...]   boot a VM and run argv (interactive;
+amber run [-d] [opts] <image|template> [-- <argv>...]
+                                                 boot a VM and run argv (interactive;
                                                   -d = detached, prints an id)
+    opts: -p host:guest   forward a host port to this VM (repeatable)
+          --vcpus N       guest CPUs, 1-8
+          --ram MiB       RAM ceiling for this VM
+          --no-net        no guest networking
 amber template <image> <dir>                     build a ready-to-exec template
 amber exec <template-dir> -- <command>           run a command in a warm fork (exit code)
 amber fork [-i] <template-dir>                    fork a template (-i attaches the terminal)
 amber restore <snapshot-dir>                      resume a snapshot mid-execution
 
 amber up | down                                  start / stop the amberd daemon
-amber ps                                         list VMs (ID PID STATE AGE CAP RSS IMAGE)
+amber ps                                         list VMs (ID PID STATE AGE CAP RSS
+                                                  [PORTS] IMAGE)
 amber logs <id>                                  stream a detached VM's output
 amber pause <id> | resume <id>                   freeze / unfreeze a running VM in place
 amber rm <id>                                    kill a VM
