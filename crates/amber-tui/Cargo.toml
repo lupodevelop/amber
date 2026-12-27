@@ -1,0 +1,18 @@
+[package]
+name = "amber-tui"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "amber-tui"
+path = "src/main.rs"
+
+[dependencies]
+amber-proto.workspace = true
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "macros"] }
+crossterm = "0.29"
+serde_json = "1"
+vt100 = "0.18"

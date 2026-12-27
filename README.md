@@ -159,6 +159,31 @@ amber boot <kernel-Image> [initramfs] [disk]     boot a raw kernel (no OCI)
 stdin/stdout), otherwise it runs the VM in-process. Each VM is its own host
 process: HVF is one-VM-per-process, which is also the isolation boundary.
 
+## Dashboard
+
+`amber-tui` is a live view of the fleet, built alongside `amber` and installed
+next to it:
+
+```text
+amber-tui
+```
+
+- **fleet** — the VM table, with a memory gauge and the forwarded ports
+- **console** — attach to a running VM: its output live, and `i` to type into it
+  (a real terminal emulator, so `top` and `vi` render)
+- **metrics** — RSS per VM over time; the daemon samples continuously, so the
+  charts open with history rather than filling up from empty
+- **templates** — manifest templates and how many warm forks are staged
+
+`n` starts a VM (image, command, vCPUs, RAM, ports), `p` pauses or resumes, `x`
+kills after a confirmation, `?` lists every key.
+
+Attaching is not exclusive: several clients can watch and type at once, and
+`amber logs -f` is the same channel without the UI. The console pane grows with
+the window but never below the guest's own 80x24: a serial console has no resize
+signal, so a narrower grid would wrap the guest's lines in the wrong place. Set
+`AMBER_TUI_SIZE=COLSxROWS` for a guest booted with a different geometry.
+
 ## Guides
 
 ### Snapshot, restore, fork, exec
@@ -272,6 +297,7 @@ crates/
   amber-kvm    Linux/KVM backend (in-kernel vGICv3, arch timer, PSCI), via kvm-ioctls
   amber-net    host-side network backends behind a NetBackend seam (smoltcp today)
   amber-proto  the daemon's wire protocol, shared by its clients
+  amber-tui    the terminal dashboard, a client of the daemon
   amber-image  OCI pull, layer flatten, squashfs pack, cpio initramfs, build cache
   amber        CLI + amberd control plane (run/exec/template/fork/ps/budget/...)
 ```

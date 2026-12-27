@@ -14,6 +14,7 @@ arch="${2:-arm64}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 bin="$ROOT/target/release/amber"
+tui="$ROOT/target/release/amber-tui"
 [ -x "$bin" ] || { echo "no binary at $bin (build it first)" >&2; exit 1; }
 for a in assets/Image assets/amber-agent assets/irx/bin/busybox assets/irx/lib/ld-musl-aarch64.so.1; do
   [ -e "$ROOT/$a" ] || { echo "missing $a — run 'make kernel', build-agent.sh, fetch-assets.sh" >&2; exit 1; }
@@ -23,6 +24,9 @@ stage="$(mktemp -d)"
 dir="$stage/amber"
 mkdir -p "$dir/assets/irx"
 cp "$bin" "$dir/amber"
+# The dashboard ships alongside, when it was built. Optional: it needs no assets
+# and no entitlement, so a bundle without it is still a working amber.
+[ -f "$tui" ] && cp "$tui" "$dir/amber-tui"
 cp "$ROOT/assets/Image" "$dir/assets/Image"
 cp "$ROOT/assets/amber-agent" "$dir/assets/amber-agent"
 cp -R "$ROOT/assets/irx/." "$dir/assets/irx/"

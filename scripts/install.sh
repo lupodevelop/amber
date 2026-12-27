@@ -57,6 +57,10 @@ mkdir -p "$prefix/lib" "$prefix/bin"
 rm -rf "$prefix/lib/amber"
 mv "$tmp/amber" "$prefix/lib/amber"
 ln -sf "$prefix/lib/amber/amber" "$prefix/bin/amber"
+# Older releases have no dashboard.
+if [ -x "$prefix/lib/amber/amber-tui" ]; then
+  ln -sf "$prefix/lib/amber/amber-tui" "$prefix/bin/amber-tui"
+fi
 # macOS: clear the download quarantine so HVF runs the ad-hoc-signed binary.
 [ "$os" = macos ] && xattr -dr com.apple.quarantine "$prefix/lib/amber" 2>/dev/null || true
 
