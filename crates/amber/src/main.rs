@@ -955,8 +955,11 @@ fn cmd_template(args: &[String]) -> ExitCode {
     // Templates carry net + vsock so forked/exec'd sandboxes have internet and the
     // exec control channel. The fork's restore provides fresh backends. The base
     // here is a throwaway: the agent is snapshotted before it dials, so nothing
-    // connects during template creation.
-    std::env::set_var("AMBER_NET", "smoltcp");
+    // connects during template creation. AMBER_NET=none builds one with no network
+    // device, and its forks have none either.
+    if std::env::var_os("AMBER_NET").is_none() {
+        std::env::set_var("AMBER_NET", "smoltcp");
+    }
     std::env::set_var("AMBER_VSOCK", format!("/tmp/amber-tmpl-vsock-{}", std::process::id()));
     std::env::set_var("AMBER_SNAPSHOT", dir);
     std::env::set_var("AMBER_SNAPSHOT_MARKER", "__AMBER_READY__");
