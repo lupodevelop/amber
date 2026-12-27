@@ -39,7 +39,7 @@ fuzz:
 # boot, which needs real /dev/kvm. Needs Docker.
 check-linux:
 	docker run --rm -v "$(PWD):/work" -w /work rust:bookworm bash -euc '\
-	  rustup component add clippy >/dev/null 2>&1; \
+	  rustup toolchain install >/dev/null 2>&1; \
 	  export CARGO_TARGET_DIR=/work/target-linux; \
 	  cargo clippy -p amber -p amber-kvm --all-targets -- -D warnings; \
 	  cargo test -p amber-core; \
