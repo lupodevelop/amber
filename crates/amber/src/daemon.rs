@@ -6,9 +6,9 @@
 //! model amber wants). `RunOneShot` spawns a child and relays its stdin/stdout to
 //! the client; `List`/`Kill`/`Shutdown` manage the fleet.
 
-use crate::proto::{
-    self, read_frame, write_frame, write_reply, Reply, Request, VmInfo, TAG_REPLY, TAG_REQUEST,
-    TAG_STDERR, TAG_STDIN, TAG_STDOUT,
+use amber_proto::{
+    self as proto, read_frame, write_frame, write_reply, Reply, Request, VmInfo, TAG_REPLY,
+    TAG_REQUEST, TAG_STDERR, TAG_STDIN, TAG_STDOUT,
 };
 use std::collections::HashMap;
 use std::io::{self, Read, Write};

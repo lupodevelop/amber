@@ -8,9 +8,9 @@
 
 mod daemon;
 mod manifest;
-mod proto;
 
 use amber_core::{Vm, VmConfig};
+use amber_proto as proto;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;

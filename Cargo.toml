@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/amber-core", "crates/amber-hvf", "crates/amber-kvm", "crates/amber-image", "crates/amber-net", "crates/amber"]
+members = ["crates/amber-core", "crates/amber-hvf", "crates/amber-kvm", "crates/amber-image", "crates/amber-net", "crates/amber-proto", "crates/amber"]
 
 [workspace.package]
 edition = "2021"
@@ -20,3 +20,4 @@ amber-hvf = { path = "crates/amber-hvf" }
 amber-kvm = { path = "crates/amber-kvm" }
 amber-image = { path = "crates/amber-image" }
 amber-net = { path = "crates/amber-net" }
+amber-proto = { path = "crates/amber-proto" }

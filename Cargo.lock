@@ -72,6 +72,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "amber-proto"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ambervm"
 version = "0.2.0"
 dependencies = [
@@ -80,6 +89,7 @@ dependencies = [
  "amber-image",
  "amber-kvm",
  "amber-net",
+ "amber-proto",
  "env_logger",
  "libc",
  "log",

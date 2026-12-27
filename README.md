@@ -265,6 +265,7 @@ crates/
   amber-hvf    Apple Silicon Hypervisor.framework backend + the software GICv2
   amber-kvm    Linux/KVM backend (in-kernel vGICv3, arch timer, PSCI), via kvm-ioctls
   amber-net    host-side network backends behind a NetBackend seam (smoltcp today)
+  amber-proto  the daemon's wire protocol, shared by its clients
   amber-image  OCI pull, layer flatten, squashfs pack, cpio initramfs, build cache
   amber        CLI + amberd control plane (run/exec/template/fork/ps/budget/...)
 ```
