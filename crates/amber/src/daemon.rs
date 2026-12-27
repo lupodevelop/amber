@@ -42,6 +42,8 @@ struct VmEntry {
     /// The console of a detached VM, which clients can attach to. `None` for VMs
     /// whose output goes straight to one client or to a file.
     console: Option<Arc<Console>>,
+    /// RSS samples, oldest first.
+    rss_history: std::collections::VecDeque<u64>,
 }
 
 /// A detached VM's console, shared between the thread that reads it and the
@@ -291,6 +293,7 @@ fn reserve(
             stdin: None,
             vsock: None,
             console: None,
+            rss_history: Default::default(),
         },
     );
     Ok((id, kill))
@@ -804,6 +807,19 @@ fn raise_fd_limit() {
     }
 }
 
+/// Samples kept per VM: twenty minutes at one a second.
+const RSS_SAMPLES: usize = 1200;
+
+/// Take one RSS sample of every live VM.
+fn sample_rss(reg: &Registry) {
+    for e in reg.locked().values_mut().filter(|e| e.info.pid != 0) {
+        if e.rss_history.len() == RSS_SAMPLES {
+            e.rss_history.pop_front();
+        }
+        e.rss_history.push_back(rss_bytes(e.info.pid));
+    }
+}
+
 pub fn serve() -> io::Result<()> {
     raise_fd_limit();
     let sock = proto::socket_path();
@@ -820,6 +836,14 @@ pub fn serve() -> io::Result<()> {
     let reg: Registry = Arc::new(Mutex::new(HashMap::new()));
     let counter = Arc::new(AtomicU64::new(0));
     let pool: Pool = Arc::new(Mutex::new(HashMap::new()));
+
+    thread::spawn({
+        let reg = reg.clone();
+        move || loop {
+            sample_rss(&reg);
+            thread::sleep(Duration::from_secs(proto::HISTORY_INTERVAL_SECS));
+        }
+    });
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -889,6 +913,43 @@ fn handle(
     };
 
     match req {
+        Request::Templates => {
+            // The manifest is the source of truth for what exists; the pool map
+            // says which of them have warm forks staged right now.
+            let manifest = crate::manifest::Manifest::load().unwrap_or_default();
+            let staged = pool.locked().clone();
+            let templates = manifest
+                .template
+                .iter()
+                .map(|(name, t)| proto::TemplateInfo {
+                    name: name.clone(),
+                    image: t.image.clone(),
+                    ram_bytes: t
+                        .ram_cap
+                        .as_deref()
+                        .and_then(crate::manifest::parse_size)
+                        .map(|b| b as u64)
+                        .unwrap_or(DEFAULT_MEM_BYTES),
+                    vcpus: t.vcpus.unwrap_or(1),
+                    warm: staged.get(name).map_or(0, |v| v.len()),
+                })
+                .collect();
+            write_reply(
+                &mut stream,
+                &Reply::Templates { templates, pool_target: pool_target() },
+            )?;
+        }
+        Request::History => {
+            let series: Vec<(String, Vec<u64>)> = reg
+                .locked()
+                .values()
+                .map(|e| (e.info.id.clone(), e.rss_history.iter().copied().collect()))
+                .collect();
+            write_reply(
+                &mut stream,
+                &Reply::History { series, interval_secs: proto::HISTORY_INTERVAL_SECS },
+            )?;
+        }
         Request::List => {
             // Snapshot under the lock, then sample RSS (a subprocess) unlocked.
             let mut vms: Vec<VmInfo> = reg.locked().values().map(|e| e.info.clone()).collect();
@@ -1526,6 +1587,7 @@ mod tests {
             stdin: None,
             vsock: None,
             console: None,
+            rss_history: Default::default(),
         }
     }
 
@@ -1696,6 +1758,21 @@ mod tests {
         let mut gone = Command::new("true").spawn().unwrap();
         gone.wait().unwrap();
         assert_eq!(rss_bytes(gone.id()), 0);
+    }
+
+    #[test]
+    fn rss_history_is_bounded_and_skips_vms_not_yet_spawned() {
+        let reg: Registry = Arc::new(Mutex::new(HashMap::new()));
+        reg.locked().insert("booting".into(), fake_entry("booting"));
+        let mut live = fake_entry("live");
+        live.info.pid = std::process::id();
+        live.rss_history = std::iter::repeat_n(1, RSS_SAMPLES).collect();
+        reg.locked().insert("live".into(), live);
+        sample_rss(&reg);
+        let g = reg.locked();
+        assert!(g["booting"].rss_history.is_empty());
+        assert_eq!(g["live"].rss_history.len(), RSS_SAMPLES);
+        assert!(*g["live"].rss_history.back().unwrap() > 1);
     }
 
     #[test]
