@@ -781,3 +781,57 @@ mod tests {
         assert!(dev.rx.is_empty());
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use std::os::fd::FromRawFd;
+
+    struct Refuse;
+    impl VsockBackend for Refuse {
+        fn dial(&mut self, _: u32) -> Option<UnixStream> {
+            None
+        }
+        fn accept(&mut self) -> Option<(u32, UnixStream)> {
+            None
+        }
+    }
+
+    /// With no connection open, any packet is parsed without panicking and is
+    /// answered with at most one reply that carries no payload.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn any_guest_packet_gets_at_most_one_reply() {
+        let bytes: [u8; HDR_LEN + 4] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= bytes.len());
+
+        let mut dev = VsockDevice::new(3, Box::new(Refuse));
+        dev.on_guest_packet(&bytes[..n]);
+        assert!(dev.rx.len() <= 1);
+        assert!(dev.rx.front().is_none_or(|p| p.len() == HDR_LEN));
+        assert!(dev.conns.is_empty());
+    }
+
+    /// Sending a full window never puts more in flight than the guest advertised,
+    /// even when the guest lies about what it has consumed.
+    #[kani::proof]
+    fn the_send_window_never_exceeds_the_guest_credit() {
+        // The descriptor is never used, and must not be closed.
+        let conn = std::mem::ManuallyDrop::new(Conn {
+            guest_port: 0,
+            host_port: 0,
+            stream: unsafe { UnixStream::from_raw_fd(0) },
+            peer_buf_alloc: kani::any(),
+            peer_fwd_cnt: kani::any(),
+            tx_cnt: kani::any(),
+            fwd_cnt: 0,
+            to_host: VecDeque::new(),
+            up: true,
+            host_done: false,
+        });
+        let window = conn.guest_window();
+        let in_flight = conn.tx_cnt.wrapping_sub(conn.peer_fwd_cnt);
+        assert!(window == 0 || in_flight as u64 + window as u64 == conn.peer_buf_alloc as u64);
+    }
+}

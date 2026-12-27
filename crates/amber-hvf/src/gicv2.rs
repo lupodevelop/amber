@@ -902,3 +902,54 @@ mod tests {
         g.dist_write(0, gicd::ITARGETSR, 4, 0xffff_ffff);
     }
 }
+
+/// The guest chooses the offset, size and value of every GIC access. Two vcpus
+/// keep the proofs tractable while still covering the banked registers.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const CPUS: usize = 2;
+
+    fn any_access() -> (usize, u64, u8, u64) {
+        let (cpu, off, size) = (kani::any(), kani::any(), kani::any());
+        kani::assume(cpu < CPUS);
+        kani::assume(matches!(size, 1 | 2 | 4 | 8));
+        (cpu, off, size, kani::any())
+    }
+
+    #[kani::proof]
+    #[kani::unwind(33)]
+    #[kani::solver(cadical)]
+    fn distributor_reads_are_in_bounds() {
+        let g = GicV2::with_cpus(CPUS);
+        let (cpu, off, size, _) = any_access();
+        g.dist_read(cpu, off, size);
+    }
+
+    /// Writes stay in bounds, and SPIs are only ever routed to vcpus that exist.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    #[kani::solver(cadical)]
+    fn distributor_writes_are_in_bounds_and_target_existing_cpus() {
+        let mut g = GicV2::with_cpus(CPUS);
+        let (cpu, off, size, val) = any_access();
+        g.dist_write(cpu, off, size, val);
+        let spi: usize = kani::any();
+        kani::assume((PRIVATE..NUM_INTID).contains(&spi));
+        assert_eq!(g.targets[spi] >> CPUS, 0);
+    }
+
+    /// An IPI, a CPU-interface write and an end-of-interrupt for any INTID, in bounds
+    /// even when nothing was acknowledged.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    #[kani::solver(cadical)]
+    fn ipis_and_cpu_interface_writes_are_in_bounds() {
+        let mut g = GicV2::with_cpus(CPUS);
+        let (cpu, off, size, val) = any_access();
+        g.sgir(cpu, kani::any());
+        g.cpu_write(cpu, off, size, val);
+        g.end_of_interrupt(cpu, val as u32 & 0x3ff);
+    }
+}

@@ -90,13 +90,8 @@ impl GuestMemory {
     /// Copy `bytes` into the guest at guest-physical `gpa`. Used to place the
     /// kernel image and the DTB before boot.
     pub fn write(&self, gpa: u64, bytes: &[u8]) -> Result<()> {
-        let off = gpa
-            .checked_sub(self.base)
-            .filter(|o| (*o as usize).checked_add(bytes.len()).is_some_and(|e| e <= self.len))
-            .ok_or_else(|| Error::Loader(format!("write {:#x}+{} out of range", gpa, bytes.len())))?
-            as usize;
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.host.as_ptr().add(off), bytes.len());
+        if !self.ram().write(gpa, bytes) {
+            return Err(Error::Loader(format!("write {:#x}+{} out of range", gpa, bytes.len())));
         }
         Ok(())
     }
@@ -131,6 +126,12 @@ pub struct GuestRam {
 unsafe impl Send for GuestRam {}
 
 impl GuestRam {
+    /// A view of `backing` at any guest address, for proofs in other modules.
+    #[cfg(kani)]
+    pub(crate) fn any_over(backing: &mut [u8]) -> Self {
+        GuestRam { host: backing.as_mut_ptr(), base: kani::any(), len: backing.len() }
+    }
+
     fn offset(&self, gpa: u64, n: usize) -> Option<usize> {
         let off = gpa.checked_sub(self.base)? as usize;
         (off.checked_add(n)? <= self.len).then_some(off)
@@ -280,5 +281,43 @@ mod tests {
         assert!(r.host_ptr_at(BASE, 0x1000).is_some());
         assert!(r.host_ptr_at(BASE, 0x1001).is_none());
         assert!(r.host_ptr_at(BASE - 1, 1).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every base, length and guest address, a range is accepted exactly when
+    /// it lies inside RAM. The expected answer is computed in u128, where the sums
+    /// cannot overflow.
+    #[kani::proof]
+    fn offset_accepts_exactly_the_ranges_inside_ram() {
+        let ram = GuestRam { host: NonNull::dangling().as_ptr(), base: kani::any(), len: kani::any() };
+        let (gpa, n): (u64, usize) = (kani::any(), kani::any());
+
+        let (start, base) = (gpa as u128, ram.base as u128);
+        let inside = start >= base && start - base + n as u128 <= ram.len as u128;
+
+        let off = ram.offset(gpa, n);
+        assert_eq!(off.is_some(), inside);
+        if let Some(off) = off {
+            assert_eq!(off as u128, start - base);
+        }
+    }
+
+    /// Any guest address and any length up to the buffer: Kani checks that the
+    /// copies never leave the backing array. RAM and buffer sizes are bounded.
+    #[kani::proof]
+    fn reads_and_writes_stay_inside_ram() {
+        let mut backing = [0u8; 32];
+        let ram = GuestRam { host: backing.as_mut_ptr(), base: kani::any(), len: backing.len() };
+        let gpa: u64 = kani::any();
+        let mut buf: [u8; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+
+        assert_eq!(ram.write(gpa, &buf[..n]), ram.in_range(gpa, n));
+        assert_eq!(ram.read(gpa, &mut buf[..n]), ram.in_range(gpa, n));
     }
 }

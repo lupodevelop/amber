@@ -33,6 +33,22 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit
 
+  # Bounded model checking of the code that handles guest-controlled input.
+  proofs:
+    name: formal proofs (Kani)
+    # amber-hvf only compiles on macOS.
+    runs-on: macos-latest
+    env:
+      KANI_VERSION: 0.69.0
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: install Kani
+        run: |
+          cargo install kani-verifier --version "$KANI_VERSION" --locked
+          cargo kani setup
+      - name: check proofs
+        run: cargo kani -p amber-core -p amber-hvf -j --output-format terse
+
   # The Linux sandbox (seccomp + Landlock) is the host-protection barrier and is
   # untestable on macOS, so it gets its own arm64-Linux job. Cheap: build + run the
   # in-process probe that applies the real policy and checks exec/writes are denied

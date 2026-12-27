@@ -22,3 +22,6 @@ log.workspace = true
 # `--no-default-features` to drop the software GIC entirely.
 default = ["swgic"]
 swgic = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

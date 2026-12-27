@@ -1329,3 +1329,114 @@ mod tests {
         assert_eq!(b.capture().queues[0][0], QUEUE_MAX as u64);
     }
 }
+
+/// The guest owns the rings, the descriptors and every register value, so all of
+/// them are symbolic. Ring and RAM sizes are bounded to keep the proofs tractable.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const RING: u16 = 3;
+
+    struct Probe {
+        handled: Arc<AtomicU64>,
+    }
+    impl VirtioDevice for Probe {
+        fn device_id(&self) -> u32 {
+            0
+        }
+        fn handle(&mut self, _: usize, _: &GuestRam, _: &[Buf]) -> u32 {
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            kani::any()
+        }
+    }
+
+    fn any_queue(max: u32) -> Queue {
+        let num = kani::any();
+        kani::assume(num <= max);
+        Queue {
+            num,
+            ready: kani::any(),
+            desc: kani::any(),
+            avail: kani::any(),
+            used: kani::any(),
+            last_avail: kani::any(),
+        }
+    }
+
+    fn device(queue: Queue) -> (VirtioMmio, Arc<AtomicU64>) {
+        let handled = Arc::new(AtomicU64::new(0));
+        let mut mmio = VirtioMmio::new(Box::new(Probe { handled: handled.clone() }));
+        mmio.queues[0] = queue;
+        (mmio, handled)
+    }
+
+    /// A chain has at most one entry per ring slot, even when `next` forms a cycle,
+    /// and every buffer it yields can be trusted as [`Buf`] promises.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn descriptor_chains_are_bounded_and_inside_ram() {
+        let mut backing: [u8; 48] = kani::any();
+        let ram = GuestRam::any_over(&mut backing);
+        let qsz: u16 = kani::any();
+        kani::assume(qsz <= RING);
+
+        let bufs = collect_chain(&ram, kani::any(), kani::any(), qsz);
+        assert!(bufs.len() <= qsz as usize);
+        for b in &bufs {
+            assert!(b.len <= MAX_DESC_LEN);
+            assert!(b.len == 0 || ram.in_range(b.addr, b.len as usize));
+        }
+    }
+
+    /// Delivering a payload consumes exactly one posted buffer or changes nothing.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn an_injected_frame_consumes_one_buffer() {
+        let mut backing: [u8; 48] = kani::any();
+        let ram = GuestRam::any_over(&mut backing);
+        let mut q = any_queue(RING as u32);
+        let before = q.last_avail;
+        let data: [u8; 4] = kani::any();
+
+        let delivered = inject_one(&ram, &mut q, &data);
+        assert_eq!(q.last_avail, before.wrapping_add(delivered as u16));
+    }
+
+    /// One notify services at most one chain per ring slot, whatever the available
+    /// index says.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_notify_does_bounded_work() {
+        let mut backing: [u8; 32] = kani::any();
+        let (mut mmio, handled) = device(any_queue(2));
+        mmio.attach(GuestRam::any_over(&mut backing));
+
+        mmio.process(kani::any());
+        assert!(handled.load(Ordering::Relaxed) <= mmio.queues[0].num as u64);
+    }
+
+    /// No register write can make a ring larger than advertised. The ring-index
+    /// arithmetic relies on this.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn register_writes_keep_the_ring_size_bounded() {
+        let (mut mmio, _) = device(any_queue(QUEUE_MAX));
+        mmio.queue_sel = kani::any();
+        mmio.write(kani::any(), kani::any(), kani::any());
+        assert!(mmio.queues[0].num <= QUEUE_MAX);
+    }
+
+    /// The same bound holds for state loaded from a snapshot.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn a_restored_ring_size_is_bounded() {
+        let (mut mmio, _) = device(Queue::default());
+        mmio.restore(&crate::snapshot::VirtioDevState {
+            status: kani::any(),
+            interrupt_status: kani::any(),
+            queues: vec![kani::any()],
+        });
+        assert!(mmio.queues[0].num <= QUEUE_MAX);
+    }
+}
