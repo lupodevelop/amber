@@ -118,6 +118,11 @@ fn extract<R: io::Read>(
 
     match kind {
         EntryType::Directory => {
+            // Only a real directory is merged into. Anything else is replaced: a
+            // symlink left by the image would send the chmod to a host directory.
+            if !fs::symlink_metadata(out).is_ok_and(|md| md.is_dir()) {
+                remove_any(out)?;
+            }
             fs::create_dir_all(out)?;
             let _ = fs::set_permissions(out, fs::Permissions::from_mode(mode));
         }
@@ -245,6 +250,47 @@ mod tests {
         h.set_mode(0o644);
         h.set_size(data.len() as u64);
         b.append_data(&mut h, path, data).unwrap();
+    }
+
+    fn dir(b: &mut Builder<GzEncoder<Vec<u8>>>, path: &str, mode: u32) {
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_mode(mode);
+        h.set_size(0);
+        b.append_data(&mut h, path, io::empty()).unwrap();
+    }
+
+    fn symlink(b: &mut Builder<GzEncoder<Vec<u8>>>, path: &str, target: &Path) {
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Symlink);
+        h.set_mode(0o777);
+        h.set_size(0);
+        b.append_link(&mut h, path, target).unwrap();
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn directory_entry_replaces_a_symlink_instead_of_following_it() {
+        let outside = tmp("outside-5");
+        let dest = tmp("dest-5");
+        let layer = tmp("layer-5.tar.gz");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        write_layer(&layer, |b| {
+            symlink(b, "esc", &outside);
+            dir(b, "esc", 0o777);
+        });
+
+        flatten(&[layer], &dest).unwrap();
+
+        assert_eq!(mode_of(&outside), 0o700, "a layer changed a host directory");
+        assert!(fs::symlink_metadata(dest.join("esc")).unwrap().is_dir());
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&dest);
     }
 
     #[test]
