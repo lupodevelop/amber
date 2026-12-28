@@ -8,6 +8,8 @@
 - `amber-tui` is a live dashboard for the running VMs.
 - `amber logs -f` follows a VM's output.
 - Downloads in the guest are no longer corrupted when it reads slowly.
+- Restored and forked VMs on macOS keep their SIMD registers. A computation in
+  progress could give wrong results before.
 - Images are checked against their digests, and a layer without one is refused.
 - An image can no longer change the mode of a host directory, and images with
   read-only directories work.
