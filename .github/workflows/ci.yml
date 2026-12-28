@@ -1,9 +1,9 @@
 name: ci
 
-# Build, lint, and run the cross-platform unit tests. The runner is macOS because
-# the HVF backend (amber-hvf) links Hypervisor.framework and only compiles there;
-# the unit tests themselves drive no vcpu, so no entitlement or nested virt is
-# needed. The end-to-end pipeline (boot/snapshot/fork/exec) is covered by
+# Build, lint, and run the unit tests on macOS and on arm64 Linux. The HVF backend
+# (amber-hvf) links Hypervisor.framework and only compiles on macOS; the KVM backend
+# only compiles on Linux. The unit tests drive no vcpu, so no entitlement or nested
+# virt is needed. The end-to-end pipeline (boot/snapshot/fork/exec) is covered by
 # scripts/integration-test.sh, which needs real HVF + assets and runs locally.
 
 on:
@@ -49,12 +49,12 @@ jobs:
       - name: check proofs
         run: cargo kani -p amber-core -p amber-hvf -j --output-format terse
 
-  # The Linux sandbox (seccomp + Landlock) is the host-protection barrier and is
-  # untestable on macOS, so it gets its own arm64-Linux job. Cheap: build + run the
-  # in-process probe that applies the real policy and checks exec/writes are denied
-  # and a granted dir/socket is allowed. Needs a Landlock-capable kernel (Ubuntu's).
-  lockdown-linux:
-    name: linux lockdown (seccomp + landlock)
+  # Everything but the HVF backend, on arm64 Linux. The sandbox (seccomp + Landlock)
+  # is the host-protection barrier and is untestable on macOS: the in-process probe
+  # applies the real policy and checks exec/writes are denied and a granted
+  # dir/socket is allowed. Needs a Landlock-capable kernel (Ubuntu's).
+  linux:
+    name: linux (clippy, tests, lockdown)
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -62,11 +62,11 @@ jobs:
         run: |
           uname -r
           cat /sys/kernel/security/lsm 2>/dev/null || echo "no /sys/kernel/security/lsm"
-      # The macOS gate can't lint Linux-only code (the KVM backend, the /proc and
-      # seccomp/Landlock paths), so clippy them here.
       - run: rustup toolchain install
-      - name: clippy linux-only code (warnings are errors)
-        run: cargo clippy -p ambervm -p amber-tui -p amber-kvm --all-targets -- -D warnings
+      - name: clippy (warnings are errors)
+        run: cargo clippy --workspace --exclude amber-hvf --all-targets -- -D warnings
+      - name: unit tests
+        run: cargo test --workspace --exclude amber-hvf
       - name: build amber
         run: cargo build -p ambervm -p amber-tui
       - name: deny exec + writes (default policy)
