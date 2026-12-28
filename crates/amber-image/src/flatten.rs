@@ -9,6 +9,7 @@
 
 use crate::Result;
 use flate2::read::GzDecoder;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::io::{Read, Seek, SeekFrom};
@@ -29,12 +30,15 @@ pub fn flatten(layers: &[PathBuf], dest: &Path) -> Result<()> {
 
 fn flatten_limited(layers: &[PathBuf], dest: &Path, max_total: u64) -> Result<()> {
     if dest.exists() {
-        fs::remove_dir_all(dest)?;
+        remove_tree(dest)?;
     }
     fs::create_dir_all(dest)?;
     // Canonical root for the symlink-containment check below.
     let root = dest.canonicalize()?;
     let mut written: u64 = 0;
+    // Set only once every layer is in: a read-only directory would refuse the
+    // entries that come after it.
+    let mut dir_modes = BTreeMap::new();
 
     for layer in layers {
         // Registry layers are gzipped; a local `docker save` tar is plain tar.
@@ -85,6 +89,18 @@ fn flatten_limited(layers: &[PathBuf], dest: &Path, max_total: u64) -> Result<()
                 continue;
             }
             written += extract(&mut entry, &out, &root, max_total - written)?;
+            if entry.header().entry_type() == EntryType::Directory {
+                dir_modes.insert(rel, entry.header().mode().unwrap_or(0o755));
+            }
+        }
+    }
+
+    // Children first, while their parents can still be searched. A path that no
+    // longer resolves to itself was deleted or now goes through a symlink.
+    for (rel, mode) in dir_modes.iter().rev() {
+        let path = root.join(rel);
+        if path.canonicalize().is_ok_and(|p| p == path) && path.is_dir() {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(*mode));
         }
     }
     Ok(())
@@ -118,13 +134,12 @@ fn extract<R: io::Read>(
 
     match kind {
         EntryType::Directory => {
-            // Only a real directory is merged into. Anything else is replaced: a
-            // symlink left by the image would send the chmod to a host directory.
+            // Only a real directory is merged into. Anything else is replaced, a
+            // symlink above all: it may point at a host directory.
             if !fs::symlink_metadata(out).is_ok_and(|md| md.is_dir()) {
                 remove_any(out)?;
             }
             fs::create_dir_all(out)?;
-            let _ = fs::set_permissions(out, fs::Permissions::from_mode(mode));
         }
         EntryType::Regular | EntryType::Continuous => {
             if let Some(parent) = out.parent() {
@@ -206,6 +221,23 @@ fn rootfs_root(out: &Path, entry_rel: &Path) -> Option<PathBuf> {
         root = root.parent()?.to_path_buf();
     }
     Some(root)
+}
+
+/// Delete a flattened rootfs. A read-only directory refuses to lose its entries,
+/// so every directory is made writable first.
+pub fn remove_tree(root: &Path) -> Result<()> {
+    fn unlock(dir: &Path) -> io::Result<()> {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                unlock(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    unlock(root)?;
+    Ok(fs::remove_dir_all(root)?)
 }
 
 fn remove_any(path: &Path) -> Result<()> {
@@ -291,6 +323,55 @@ mod tests {
         assert!(fs::symlink_metadata(dest.join("esc")).unwrap().is_dir());
         let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn read_only_directories_can_be_filled_by_any_layer() {
+        let dest = tmp("dest-6");
+        let (lower, upper) = (tmp("layer-6a.tar.gz"), tmp("layer-6b.tar.gz"));
+        write_layer(&lower, |b| {
+            dir(b, "opt", 0o555);
+            dir(b, "opt/bin", 0o511);
+            reg(b, "opt/bin/one", b"1");
+        });
+        write_layer(&upper, |b| reg(b, "opt/bin/two", b"2"));
+
+        // Twice: the second run has to clear the read-only tree of the first.
+        for _ in 0..2 {
+            flatten(&[lower.clone(), upper.clone()], &dest).unwrap();
+        }
+
+        assert_eq!(fs::read(dest.join("opt/bin/one")).unwrap(), b"1");
+        assert_eq!(fs::read(dest.join("opt/bin/two")).unwrap(), b"2");
+        assert_eq!(mode_of(&dest.join("opt")), 0o555);
+        assert_eq!(mode_of(&dest.join("opt/bin")), 0o511);
+        remove_tree(&dest).unwrap();
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn directory_modes_do_not_follow_a_symlink_from_a_later_layer() {
+        let outside = tmp("outside-7");
+        let dest = tmp("dest-7");
+        let (lower, upper) = (tmp("layer-7a.tar.gz"), tmp("layer-7b.tar.gz"));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        for d in [outside.join("sub"), outside.clone()] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_layer(&lower, |b| {
+            dir(b, "a", 0o777);
+            dir(b, "a/sub", 0o777);
+        });
+        write_layer(&upper, |b| symlink(b, "a", &outside));
+
+        flatten(&[lower, upper], &dest).unwrap();
+
+        assert_eq!(mode_of(&outside), 0o700);
+        assert_eq!(mode_of(&outside.join("sub")), 0o700);
+        let _ = fs::remove_dir_all(&outside);
+        remove_tree(&dest).unwrap();
+        assert!(!outside.exists() && !dest.exists());
     }
 
     #[test]
