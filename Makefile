@@ -74,6 +74,7 @@ lint:
 
 # End-to-end smoke test of the real pipeline (needs HVF + assets). Builds first.
 test-int: build
+	CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="$(CURDIR)/scripts/run-signed.sh" cargo test -p amber-hvf -- --ignored
 	./scripts/integration-test.sh
 
 # Build the resin guest kernel (trimmed, built-in-everything arm64) into

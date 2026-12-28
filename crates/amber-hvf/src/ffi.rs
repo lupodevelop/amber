@@ -117,9 +117,39 @@ extern "C" {
     // --- snapshot restore ---
     pub fn hv_gic_set_state(data: *const c_void, size: usize) -> hv_return_t;
     pub fn hv_vcpu_set_vtimer_offset(vcpu: hv_vcpu_t, offset: u64) -> hv_return_t;
-    // NOTE: hv_vcpu_set_simd_fp_reg takes the value by NEON vector, which stable
-    // Rust cannot pass across FFI (simd_ffi is nightly). Restoring V0..V31 needs a
-    // small C shim; deferred — the FP file is don't-care for the resume proof.
+    // Takes a third argument, a NEON vector passed by value, which stable Rust
+    // cannot declare. Call it through `set_simd_fp_reg`.
+    fn hv_vcpu_set_simd_fp_reg(vcpu: hv_vcpu_t, reg: hv_simd_fp_reg_t) -> hv_return_t;
+}
+
+type SetSimdFpReg = unsafe extern "C" fn(hv_vcpu_t, hv_simd_fp_reg_t) -> hv_return_t;
+
+/// Set one SIMD/FP register of a vcpu.
+///
+/// # Safety
+/// `vcpu` must be a live vcpu owned by the calling thread.
+pub unsafe fn set_simd_fp_reg(vcpu: hv_vcpu_t, reg: hv_simd_fp_reg_t, value: [u8; 16]) -> hv_return_t {
+    call_with_vector(hv_vcpu_set_simd_fp_reg, vcpu, reg, value)
+}
+
+/// Call `f(vcpu, reg, value)` with `value` in v0, where the C ABI passes the first
+/// vector argument.
+unsafe fn call_with_vector(
+    f: SetSimdFpReg,
+    vcpu: hv_vcpu_t,
+    reg: hv_simd_fp_reg_t,
+    value: [u8; 16],
+) -> hv_return_t {
+    let ret: u64;
+    core::arch::asm!(
+        "blr {f}",
+        f = in(reg) f,
+        inlateout("x0") vcpu => ret,
+        in("x1") reg as u64,
+        in("v0") core::mem::transmute::<[u8; 16], core::arch::aarch64::uint8x16_t>(value),
+        clobber_abi("C"),
+    );
+    ret as hv_return_t
 }
 
 /// SIMD/FP register id; Q0..Q31 are 0..=31.
@@ -154,3 +184,26 @@ pub const EC_MSR_TRAP: u64 = 0x18;
 /// treats it as the idle signal: the guest is parked waiting for an interrupt
 /// that, without a GIC, will not arrive. That is the M0 ceiling.
 pub const EC_WFX: u64 = 0x01;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stands in for the framework call: stores the vector it is given at the
+    /// address in the first argument and returns the second.
+    #[unsafe(naked)]
+    unsafe extern "C" fn store_vector(_: hv_vcpu_t, _: hv_simd_fp_reg_t) -> hv_return_t {
+        core::arch::naked_asm!("str q0, [x0]", "mov w0, w1", "ret")
+    }
+
+    #[test]
+    fn the_vector_argument_arrives_whole() {
+        let value: [u8; 16] = std::array::from_fn(|i| i as u8 * 11 + 1);
+        let mut got = [0u8; 16];
+
+        let ret = unsafe { call_with_vector(store_vector, got.as_mut_ptr() as u64, 23, value) };
+
+        assert_eq!(got, value);
+        assert_eq!(ret, 23);
+    }
+}
