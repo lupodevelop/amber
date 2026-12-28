@@ -550,7 +550,7 @@ impl Vcpu for HvfVcpu {
         let mut fp = Vec::with_capacity(32);
         for q in 0..32u32 {
             let mut v = [0u8; 16];
-            unsafe { hv_vcpu_get_simd_fp_reg(self.handle, q, &mut v) };
+            unsafe { check(hv_vcpu_get_simd_fp_reg(self.handle, q, &mut v), "get simd reg")? };
             fp.push(v);
         }
 
@@ -614,10 +614,9 @@ impl Vcpu for HvfVcpu {
             unsafe { hv_vcpu_set_sys_reg(self.handle, id, v) };
         }
 
-        // SIMD/FP file (V0..V31) is captured but not yet restored: setting it
-        // needs a NEON-vector-by-value call stable Rust can't make over FFI. It is
-        // don't-care for the resume proof (the shell uses no FP).
-
+        for (q, &v) in cpu.fp.iter().enumerate() {
+            unsafe { check(set_simd_fp_reg(self.handle, q as u32, v), "set simd reg")? };
+        }
         self.set_reg(HV_REG_FPCR, cpu.fpcr)?;
         self.set_reg(HV_REG_FPSR, cpu.fpsr)?;
         self.set_reg(HV_REG_CPSR, cpu.cpsr)?;
@@ -846,5 +845,25 @@ impl Drop for HvfVcpu {
         unsafe {
             hv_vcpu_destroy(self.handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs Hypervisor.framework and a test binary signed with its entitlement"]
+    fn restore_brings_back_every_simd_register() {
+        let mem = GuestMemory::new(amber_core::layout::RAM_BASE, 1 << 20).unwrap();
+        let vm = HvfVm::create(&mem, 1).unwrap();
+        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let mut cpu = vcpu.capture().unwrap();
+        // Every byte differs from its neighbours and from the same byte elsewhere.
+        cpu.fp = (0..32).map(|q| std::array::from_fn(|i| (q * 7 + i * 13 + 1) as u8)).collect();
+
+        vcpu.restore(&cpu).unwrap();
+
+        assert_eq!(vcpu.capture().unwrap().fp, cpu.fp);
     }
 }
