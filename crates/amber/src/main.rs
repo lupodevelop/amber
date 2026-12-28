@@ -183,12 +183,18 @@ fn cmd_run(args: &[String]) -> ExitCode {
     // Raw mode so keystrokes reach the guest unbuffered (the guest tty echoes).
     let _raw = RawTerm::enable();
     match daemon::run_client(target, &argv, opts) {
-        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) => ExitCode::from(exit_byte(code)),
         Err(e) => {
             eprintln!("run failed: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// The process exit code for a guest's. Anything outside a byte means the command
+/// did not end normally, which must not look like success.
+fn exit_byte(code: i32) -> u8 {
+    u8::try_from(code).unwrap_or(u8::MAX)
 }
 
 /// Parse `run`'s flags into per-VM options, returning them with the target.
@@ -996,7 +1002,7 @@ fn cmd_exec(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     match daemon::exec(template, &cmd) {
-        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) => ExitCode::from(exit_byte(code)),
         Err(e) => {
             eprintln!("exec failed: {e}");
             ExitCode::FAILURE
@@ -1016,7 +1022,7 @@ fn cmd_fork(args: &[String]) -> ExitCode {
     if interactive {
         let _raw = RawTerm::enable();
         match daemon::fork_interactive(template) {
-            Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+            Ok(code) => ExitCode::from(exit_byte(code)),
             Err(e) => {
                 drop(_raw);
                 eprintln!("fork failed: {e}");
@@ -1329,7 +1335,7 @@ fn run(_vm: Vm) -> amber_core::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_run_opts;
+    use super::{exit_byte, parse_run_opts};
 
     fn parse(line: &str) -> Result<(amber_proto::RunOpts, Option<String>), String> {
         parse_run_opts(&line.split_whitespace().map(String::from).collect::<Vec<_>>())
@@ -1343,6 +1349,12 @@ mod tests {
         let ports: Vec<_> = opts.ports.iter().map(|p| (p.host, p.guest)).collect();
         assert_eq!(ports, [(8080, 80), (22, 22), (443, 443)]);
         assert_eq!((opts.vcpus, opts.ram_mib, opts.no_net), (Some(2), Some(256), true));
+    }
+
+    #[test]
+    fn an_abnormal_end_is_not_exit_code_zero() {
+        assert_eq!([0, 7, 255].map(exit_byte), [0, 7, 255]);
+        assert_eq!([-1, 256].map(exit_byte), [255, 255]);
     }
 
     #[test]

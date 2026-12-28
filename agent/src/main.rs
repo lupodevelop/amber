@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -157,6 +158,7 @@ fn main() {
         let _ = h.join();
     }
 
-    let rc = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-    write_frame(&sock, 3, &(rc as i32).to_le_bytes());
+    // A command killed by a signal reports 128 plus its number, as a shell does.
+    let rc = child.wait().map_or(-1, |s| s.code().unwrap_or(128 + s.signal().unwrap_or(0)));
+    write_frame(&sock, 3, &rc.to_le_bytes());
 }
