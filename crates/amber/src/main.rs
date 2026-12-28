@@ -680,7 +680,7 @@ fn cmd_boot(args: &[String]) -> ExitCode {
     let _raw = RawTerm::enable();
 
     match run(vm) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("run failed: {e}");
             ExitCode::FAILURE
@@ -903,7 +903,13 @@ fn cmd_vm(args: &[String]) -> ExitCode {
         );
     }
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Some(code)) => ExitCode::from(code),
+        // Taking a snapshot stops the VM before its command ends.
+        Ok(None) if cfg.snapshot.is_some() => ExitCode::SUCCESS,
+        Ok(None) => {
+            eprintln!("the guest stopped without reporting an exit code");
+            ExitCode::FAILURE
+        }
         Err(e) => {
             eprintln!("run failed: {e}");
             ExitCode::FAILURE
@@ -938,7 +944,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     }
     let _raw = RawTerm::enable();
     match run(vm) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code.unwrap_or(0)), // older snapshots report none
         Err(e) => {
             eprintln!("run failed: {e}");
             ExitCode::FAILURE
@@ -1211,6 +1217,7 @@ fn build_bootstrap(
         init.push_str("cp /sbin/amber-agent /newroot/sbin/amber-agent\n");
     }
     init.push_str(&format!("chroot /newroot /bin/sh -c {}\n", sh_quote(&inner)));
+    init.push_str("code=$?\n");
     // Unmount data disks cleanly before poweroff: flushes writes and leaves the
     // ext4 journal clean, so the image mounts read-only elsewhere without replay.
     if data_disks > 0 {
@@ -1220,6 +1227,8 @@ fn build_bootstrap(
             init.push_str(&format!("umount {mp} 2>/dev/null\n"));
         }
     }
+    let mark = std::str::from_utf8(amber_core::bus::EXIT_MARK).unwrap();
+    init.push_str(&format!("printf '{mark}%d\\007' $code\n"));
     init.push_str("poweroff -f\n");
 
     let mut cpio = amber_image::Cpio::new();
@@ -1312,13 +1321,13 @@ impl Drop for RawTerm {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn run(vm: Vm) -> amber_core::Result<()> {
+fn run(vm: Vm) -> amber_core::Result<Option<u8>> {
     log::info!("booting on Hypervisor.framework");
     vm.run::<amber_hvf::HvfVm>()
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn run(vm: Vm) -> amber_core::Result<()> {
+fn run(vm: Vm) -> amber_core::Result<Option<u8>> {
     log::info!("booting on KVM");
     vm.run::<amber_kvm::KvmVm>()
 }
@@ -1327,7 +1336,7 @@ fn run(vm: Vm) -> amber_core::Result<()> {
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "aarch64")
 )))]
-fn run(_vm: Vm) -> amber_core::Result<()> {
+fn run(_vm: Vm) -> amber_core::Result<Option<u8>> {
     Err(amber_core::Error::Backend(
         "no hypervisor backend: amber needs macOS+HVF or Linux+KVM on arm64".into(),
     ))

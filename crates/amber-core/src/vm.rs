@@ -293,7 +293,8 @@ impl Vm {
         self
     }
 
-    /// Boot and run on backend `H` until shutdown or a fatal fault.
+    /// Boot and run on backend `H` until shutdown or a fatal fault. Returns the exit
+    /// code of the guest's command, if the guest reported one.
     ///
     /// Two threads. The vcpu runs synchronously on this one. A second thread
     /// reads host stdin and feeds the UART: with a GIC present the host
@@ -301,7 +302,7 @@ impl Vm {
     /// interrupt, so console input has to arrive as an interrupt. The reader
     /// pushes bytes into the PL011 and raises its GIC line, which wakes the vcpu;
     /// that is what makes the console interactive rather than output-only.
-    pub fn run<H: Hypervisor + Sync>(self) -> Result<()> {
+    pub fn run<H: Hypervisor + Sync>(self) -> Result<Option<u8>> {
         let Vm {
             mem,
             vcpus,
@@ -650,7 +651,9 @@ impl Vm {
             running.store(false, Ordering::Relaxed);
             hv.request_stop();
             result
-        })
+        })?;
+        let code = pl011.lock().unwrap().exit_code();
+        Ok(code)
     }
 }
 
