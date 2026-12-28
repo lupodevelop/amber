@@ -72,7 +72,8 @@ pub enum Request {
     Fork { template: String, interactive: bool },
     /// Run one command in a fork of a template over the vsock exec channel: the
     /// in-guest agent runs it under `sh -c`, and its stdout/stderr/exit-code come
-    /// back as distinct frames (no in-band marker). Non-interactive, one-shot.
+    /// back as distinct frames (no in-band marker). Non-interactive, one-shot. The
+    /// client sends the command's stdin as `TAG_STDIN` frames, an empty one at the end.
     Exec { template: String, cmd: String },
     /// Kill a VM by id.
     Kill { id: String },

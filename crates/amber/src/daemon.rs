@@ -573,12 +573,6 @@ fn handle_exec(
     template: String,
     cmd: String,
 ) -> io::Result<()> {
-    // The client follows its request with one TAG_STDIN frame carrying the
-    // command's stdin (e.g. a tarball to copy files in); empty if none.
-    let input = match read_frame(&mut stream) {
-        Ok(Some((TAG_STDIN, b))) => b,
-        _ => Vec::new(),
-    };
     // A private vsock base for this exec; the agent dials `<base>_1`, where we
     // listen. spawn_paused passes the base to the worker as AMBER_VSOCK.
     let n = counter.fetch_add(1, Ordering::Relaxed);
@@ -593,7 +587,9 @@ fn handle_exec(
         Ok(id) => id,
         Err(e) => {
             let _ = std::fs::remove_file(&listen_path);
-            return write_reply(&mut stream, &Reply::Error { message: e.to_string() });
+            write_reply(&mut stream, &Reply::Error { message: e.to_string() })?;
+            let _ = io::copy(&mut stream, &mut io::sink());
+            return Ok(());
         }
     };
     // Resume the fork; its agent now dials our listener.
@@ -603,7 +599,7 @@ fn handle_exec(
     let result = match accept_timeout(&listener, Duration::from_secs(15)) {
         Some(mut conn) => {
             log::debug!("exec: agent connected");
-            exec_relay(&mut conn, &mut stream, &cmd, &input)
+            exec_relay(&mut conn, &mut stream, &cmd)
         }
         None => {
             log::warn!("exec: agent did not connect within timeout");
@@ -619,9 +615,13 @@ fn handle_exec(
     let _ = std::fs::remove_file(&base);
 
     match result {
-        Ok(code) => write_reply(&mut stream, &Reply::Exit { code }),
-        Err(e) => write_reply(&mut stream, &Reply::Error { message: e.to_string() }),
+        Ok(code) => write_reply(&mut stream, &Reply::Exit { code })?,
+        Err(e) => write_reply(&mut stream, &Reply::Error { message: e.to_string() })?,
     }
+    // Closing with input still unread could reset the connection before the client
+    // has seen the reply.
+    let _ = io::copy(&mut stream, &mut io::sink());
+    Ok(())
 }
 
 /// Accept one connection within `timeout`, polling the nonblocking listener.
@@ -644,23 +644,67 @@ fn accept_timeout(listener: &UnixListener, timeout: Duration) -> Option<UnixStre
     None
 }
 
-/// Send the command to the agent, relay its framed output to the client, and
-/// return the exit code. Agent frames: `[tag u8][len u32-le][payload]` with tag
-/// 1 = stdout, 2 = stderr, 3 = exit (payload = rc i32-le).
+/// In place of the input's length, tells the agent that the input follows in chunks.
+const INPUT_IN_CHUNKS: u32 = u32::MAX;
+
+/// Pass the client's input to the agent as `[len u32-le][bytes]` chunks; an empty one
+/// ends it. A client that leaves before the command ends closes the agent's connection.
+fn relay_input(mut client: UnixStream, mut conn: UnixStream) {
+    while let Ok(Some((TAG_STDIN, bytes))) = read_frame(&mut client) {
+        let len = (bytes.len() as u32).to_le_bytes();
+        if conn.write_all(&len).and_then(|()| conn.write_all(&bytes)).is_err() {
+            return;
+        }
+    }
+    let _ = conn.shutdown(Shutdown::Both);
+}
+
+/// The client's whole input, for an agent that takes it only in one piece. Input that
+/// does not start soon counts as none: the client may have inherited an idle stdin.
+fn collect_input(client: &mut UnixStream) -> io::Result<Vec<u8>> {
+    client.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let mut next = read_frame(client);
+    client.set_read_timeout(None)?;
+    let mut input = Vec::new();
+    while let Ok(Some((TAG_STDIN, bytes))) = next {
+        if bytes.is_empty() {
+            break;
+        }
+        input.extend(bytes);
+        if input.len() > proto::MAX_FRAME {
+            return Err(io::Error::other("too much input for this old template, rebuild it"));
+        }
+        next = read_frame(client);
+    }
+    Ok(input)
+}
+
+/// Send the command and its input to the agent, relay its framed output to the
+/// client, and return the exit code. Agent frames: `[tag u8][len u32-le][payload]`
+/// with tag 0 = ready for input in chunks, 1 = stdout, 2 = stderr, 3 = exit
+/// (payload = rc i32-le). Agents in older templates never send tag 0.
 fn exec_relay(
     conn: &mut UnixStream,
     client: &mut UnixStream,
     cmd: &str,
-    input: &[u8],
 ) -> io::Result<i32> {
-    // Send the command then the stdin blob: each is [u32-le len][bytes].
-    let bytes = cmd.as_bytes();
-    conn.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    conn.write_all(bytes)?;
-    conn.write_all(&(input.len() as u32).to_le_bytes())?;
-    conn.write_all(input)?;
-    conn.flush()?;
-    log::debug!("exec_relay: sent cmd ({} bytes) + input ({} bytes)", bytes.len(), input.len());
+    // An older agent stays silent, so each of its commands pays this wait.
+    conn.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let takes_chunks = conn.read_exact(&mut [0u8; 5]).is_ok();
+    conn.set_read_timeout(None)?;
+
+    conn.write_all(&(cmd.len() as u32).to_le_bytes())?;
+    conn.write_all(cmd.as_bytes())?;
+    if takes_chunks {
+        conn.write_all(&INPUT_IN_CHUNKS.to_le_bytes())?;
+        let (client, conn) = (client.try_clone()?, conn.try_clone()?);
+        thread::spawn(move || relay_input(client, conn));
+    } else {
+        let input = collect_input(client)?;
+        conn.write_all(&(input.len() as u32).to_le_bytes())?;
+        conn.write_all(&input)?;
+    }
+    log::debug!("exec_relay: sent cmd ({} bytes), input in chunks: {takes_chunks}", cmd.len());
 
     loop {
         let mut hdr = [0u8; 5];
@@ -1323,38 +1367,26 @@ pub fn fork_interactive(template: &str) -> io::Result<i32> {
 /// Run a fresh command in a fork of a ready-to-exec template: send `Exec`, then
 /// stream the in-guest agent's stdout and stderr (kept distinct) to ours and
 /// return the structured exit code. No in-band marker — the code arrives in the
-/// terminal `Exit` reply.
-/// True if stdin has input ready (or is at EOF) to read without blocking. A regular
-/// file, `/dev/null`, and a pipe that already carries data all return immediately;
-/// an open-but-idle inherited stdin times out and returns false, so `exec` doesn't
-/// hang waiting for input nobody is going to send. Producers (`tar | amber exec`)
-/// signal readable within the grace window.
-fn stdin_has_input() -> bool {
-    let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-    let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
-    rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0
-}
-
+/// terminal `Exit` reply. Our stdin follows as `TAG_STDIN` frames, an empty one at
+/// its end, while the command runs: it is not waited for, since a program that
+/// spawns us may leave us an idle stdin. A terminal is not read at all.
 pub fn exec(template: &str, cmd: &str) -> io::Result<i32> {
     let mut s = connect().ok_or_else(|| io::Error::other("no amberd (run 'amber up')"))?;
     proto::write_request(
         &mut s,
         &Request::Exec { template: template.to_string(), cmd: cmd.to_string() },
     )?;
-    // Follow with our stdin as one blob (the command's stdin in the guest, e.g. a
-    // tarball to copy files in). We read it only when there's actually input to
-    // send: a terminal, or an inherited-but-idle stdin (the common case when a
-    // program spawns `amber exec` without piping anything) must NOT make us block
-    // on a read that never reaches EOF. A regular file, `/dev/null`, or a producing
-    // pipe (`tar | amber exec`) all signal readable at once, so they still stream.
-    let input = if unsafe { libc::isatty(0) } == 1 || !stdin_has_input() {
-        Vec::new()
-    } else {
-        let mut b = Vec::new();
-        let _ = io::Read::read_to_end(&mut io::stdin(), &mut b);
-        b
-    };
-    write_frame(&mut s, TAG_STDIN, &input)?;
+    let mut wr = s.try_clone()?;
+    thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        let terminal = unsafe { libc::isatty(0) } == 1;
+        loop {
+            let n = if terminal { 0 } else { io::stdin().read(&mut buf).unwrap_or(0) };
+            if write_frame(&mut wr, TAG_STDIN, &buf[..n]).is_err() || n == 0 {
+                break;
+            }
+        }
+    });
 
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
@@ -1790,7 +1822,73 @@ mod tests {
         let (mut client, _out) = UnixStream::pair().unwrap();
         agent.write_all(&[1, 2, 0, 0, 0, b'h', b'i']).unwrap();
         agent.shutdown(Shutdown::Write).unwrap();
-        assert!(exec_relay(&mut conn, &mut client, "true", b"").is_err());
+        assert!(exec_relay(&mut conn, &mut client, "true").is_err());
+    }
+
+    fn read_block(r: &mut UnixStream) -> Vec<u8> {
+        let mut len = [0u8; 4];
+        r.read_exact(&mut len).unwrap();
+        let mut bytes = vec![0u8; u32::from_le_bytes(len) as usize];
+        r.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn input_reaches_the_command_while_it_runs() {
+        let (mut agent, mut conn) = UnixStream::pair().unwrap();
+        let (mut client, mut out) = UnixStream::pair().unwrap();
+        let relay = thread::spawn(move || exec_relay(&mut conn, &mut client, "cat"));
+
+        agent.write_all(&[0; 5]).unwrap();
+        assert_eq!(read_block(&mut agent), b"cat");
+        let mut marker = [0u8; 4];
+        agent.read_exact(&mut marker).unwrap();
+        assert_eq!(marker, INPUT_IN_CHUNKS.to_le_bytes());
+        // output first: the command does not wait for the input to be complete
+        agent.write_all(&[1, 2, 0, 0, 0, b'h', b'i']).unwrap();
+        assert_eq!(read_frame(&mut out).unwrap().unwrap(), (TAG_STDOUT, b"hi".to_vec()));
+        for chunk in [&b"one"[..], b"two", b""] {
+            write_frame(&mut out, TAG_STDIN, chunk).unwrap();
+            assert_eq!(read_block(&mut agent), chunk);
+        }
+        agent.write_all(&[3, 4, 0, 0, 0, 7, 0, 0, 0]).unwrap();
+        assert_eq!(relay.join().unwrap().unwrap(), 7);
+    }
+
+    #[test]
+    fn a_command_is_abandoned_when_its_client_leaves() {
+        let (mut agent, mut conn) = UnixStream::pair().unwrap();
+        let (mut client, mut out) = UnixStream::pair().unwrap();
+        agent.write_all(&[0; 5]).unwrap();
+        write_frame(&mut out, TAG_STDIN, b"").unwrap();
+        drop(out);
+        assert!(exec_relay(&mut conn, &mut client, "sleep 99").is_err());
+    }
+
+    #[test]
+    fn an_agent_without_chunks_gets_its_input_in_one_piece() {
+        let (mut agent, mut conn) = UnixStream::pair().unwrap();
+        let (mut client, mut out) = UnixStream::pair().unwrap();
+        for chunk in [&b"one"[..], b"two", b""] {
+            write_frame(&mut out, TAG_STDIN, chunk).unwrap();
+        }
+        let relay = thread::spawn(move || exec_relay(&mut conn, &mut client, "cat"));
+        assert_eq!(read_block(&mut agent), b"cat");
+        assert_eq!(read_block(&mut agent), b"onetwo");
+        agent.write_all(&[3, 4, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(relay.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn too_much_input_for_an_old_agent_is_an_error() {
+        let (mut client, mut out) = UnixStream::pair().unwrap();
+        let sender = thread::spawn(move || {
+            let chunk = vec![0u8; 1 << 20];
+            while write_frame(&mut out, TAG_STDIN, &chunk).is_ok() {}
+        });
+        assert!(collect_input(&mut client).is_err());
+        drop(client);
+        sender.join().unwrap();
     }
 
     #[test]
