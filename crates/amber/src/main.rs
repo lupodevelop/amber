@@ -183,12 +183,18 @@ fn cmd_run(args: &[String]) -> ExitCode {
     // Raw mode so keystrokes reach the guest unbuffered (the guest tty echoes).
     let _raw = RawTerm::enable();
     match daemon::run_client(target, &argv, opts) {
-        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) => ExitCode::from(exit_byte(code)),
         Err(e) => {
             eprintln!("run failed: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// The process exit code for a guest's. Anything outside a byte means the command
+/// did not end normally, which must not look like success.
+fn exit_byte(code: i32) -> u8 {
+    u8::try_from(code).unwrap_or(u8::MAX)
 }
 
 /// Parse `run`'s flags into per-VM options, returning them with the target.
@@ -674,7 +680,7 @@ fn cmd_boot(args: &[String]) -> ExitCode {
     let _raw = RawTerm::enable();
 
     match run(vm) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("run failed: {e}");
             ExitCode::FAILURE
@@ -897,7 +903,13 @@ fn cmd_vm(args: &[String]) -> ExitCode {
         );
     }
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Some(code)) => ExitCode::from(code),
+        // Taking a snapshot stops the VM before its command ends.
+        Ok(None) if cfg.snapshot.is_some() => ExitCode::SUCCESS,
+        Ok(None) => {
+            eprintln!("the guest stopped without reporting an exit code");
+            ExitCode::FAILURE
+        }
         Err(e) => {
             eprintln!("run failed: {e}");
             ExitCode::FAILURE
@@ -932,7 +944,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     }
     let _raw = RawTerm::enable();
     match run(vm) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code.unwrap_or(0)), // older snapshots report none
         Err(e) => {
             eprintln!("run failed: {e}");
             ExitCode::FAILURE
@@ -996,7 +1008,7 @@ fn cmd_exec(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     match daemon::exec(template, &cmd) {
-        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) => ExitCode::from(exit_byte(code)),
         Err(e) => {
             eprintln!("exec failed: {e}");
             ExitCode::FAILURE
@@ -1016,7 +1028,7 @@ fn cmd_fork(args: &[String]) -> ExitCode {
     if interactive {
         let _raw = RawTerm::enable();
         match daemon::fork_interactive(template) {
-            Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+            Ok(code) => ExitCode::from(exit_byte(code)),
             Err(e) => {
                 drop(_raw);
                 eprintln!("fork failed: {e}");
@@ -1205,6 +1217,7 @@ fn build_bootstrap(
         init.push_str("cp /sbin/amber-agent /newroot/sbin/amber-agent\n");
     }
     init.push_str(&format!("chroot /newroot /bin/sh -c {}\n", sh_quote(&inner)));
+    init.push_str("code=$?\n");
     // Unmount data disks cleanly before poweroff: flushes writes and leaves the
     // ext4 journal clean, so the image mounts read-only elsewhere without replay.
     if data_disks > 0 {
@@ -1214,6 +1227,8 @@ fn build_bootstrap(
             init.push_str(&format!("umount {mp} 2>/dev/null\n"));
         }
     }
+    let mark = std::str::from_utf8(amber_core::bus::EXIT_MARK).unwrap();
+    init.push_str(&format!("printf '{mark}%d\\007' $code\n"));
     init.push_str("poweroff -f\n");
 
     let mut cpio = amber_image::Cpio::new();
@@ -1306,13 +1321,13 @@ impl Drop for RawTerm {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn run(vm: Vm) -> amber_core::Result<()> {
+fn run(vm: Vm) -> amber_core::Result<Option<u8>> {
     log::info!("booting on Hypervisor.framework");
     vm.run::<amber_hvf::HvfVm>()
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn run(vm: Vm) -> amber_core::Result<()> {
+fn run(vm: Vm) -> amber_core::Result<Option<u8>> {
     log::info!("booting on KVM");
     vm.run::<amber_kvm::KvmVm>()
 }
@@ -1321,7 +1336,7 @@ fn run(vm: Vm) -> amber_core::Result<()> {
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "aarch64")
 )))]
-fn run(_vm: Vm) -> amber_core::Result<()> {
+fn run(_vm: Vm) -> amber_core::Result<Option<u8>> {
     Err(amber_core::Error::Backend(
         "no hypervisor backend: amber needs macOS+HVF or Linux+KVM on arm64".into(),
     ))
@@ -1329,7 +1344,7 @@ fn run(_vm: Vm) -> amber_core::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_run_opts;
+    use super::{exit_byte, parse_run_opts};
 
     fn parse(line: &str) -> Result<(amber_proto::RunOpts, Option<String>), String> {
         parse_run_opts(&line.split_whitespace().map(String::from).collect::<Vec<_>>())
@@ -1343,6 +1358,12 @@ mod tests {
         let ports: Vec<_> = opts.ports.iter().map(|p| (p.host, p.guest)).collect();
         assert_eq!(ports, [(8080, 80), (22, 22), (443, 443)]);
         assert_eq!((opts.vcpus, opts.ram_mib, opts.no_net), (Some(2), Some(256), true));
+    }
+
+    #[test]
+    fn an_abnormal_end_is_not_exit_code_zero() {
+        assert_eq!([0, 7, 255].map(exit_byte), [0, 7, 255]);
+        assert_eq!([-1, 256].map(exit_byte), [255, 255]);
     }
 
     #[test]

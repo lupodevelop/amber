@@ -81,7 +81,6 @@ tar -C ./project -cf - . | amber exec ./box -- 'tar -xf - && ls'
 - Only arm64 hosts and arm64 images are supported.
 - The Linux backend has been tested under emulation only: boot, snapshot,
   several CPUs and pause. Networking and `exec` are not tested there yet.
-- `amber run` does not return the command's exit code. `amber exec` does.
 - Guests have TCP and DNS over IPv4. There is no IPv6 and no other UDP.
 
 ## Security

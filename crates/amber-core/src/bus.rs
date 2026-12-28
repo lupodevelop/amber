@@ -7,6 +7,11 @@
 
 use std::collections::VecDeque;
 
+/// Starts the message in which the guest's init reports the command's exit code:
+/// this, the code in decimal, and a BEL. It has the form of a terminal control
+/// string, so a console that does not know it shows nothing.
+pub const EXIT_MARK: &[u8] = b"\x1b]amber-exit;";
+
 /// A PL011 PrimeCell UART, enough for an interactive console: TX to a host sink,
 /// an RX FIFO fed by `push_rx`, the control/mask/status registers the driver
 /// drives, and the AMBA ID registers it probes. The single interrupt line is
@@ -28,6 +33,9 @@ pub struct Pl011 {
     marker: Vec<u8>,
     tx_tail: VecDeque<u8>,
     marked: bool,
+    /// Output held back because it may be the start of an exit report.
+    held: Vec<u8>,
+    exit_code: Option<u8>,
 }
 
 impl Pl011 {
@@ -73,6 +81,8 @@ impl Pl011 {
             marker: Vec::new(),
             tx_tail: VecDeque::new(),
             marked: false,
+            held: Vec::new(),
+            exit_code: None,
         }
     }
 
@@ -87,6 +97,12 @@ impl Pl011 {
     /// Whether the armed marker has appeared in the guest's console output.
     pub fn marked(&self) -> bool {
         self.marked
+    }
+
+    /// The exit code the guest reported last. A program can print a report too, but
+    /// init prints its own after the program has ended.
+    pub fn exit_code(&self) -> Option<u8> {
+        self.exit_code
     }
 
     /// Push a received byte from the host into the RX FIFO and raise the raw RX
@@ -117,6 +133,35 @@ impl Pl011 {
         self.fbrd = r[3];
         self.lcr_h = r[4];
         self.ifls = r[5];
+    }
+
+    /// Pass a byte of guest output to the console, unless it belongs to an exit
+    /// report.
+    fn show(&mut self, byte: u8) {
+        self.held.push(byte);
+        let possible = match self.held.strip_prefix(EXIT_MARK) {
+            None => EXIT_MARK.starts_with(&self.held),
+            Some([digits @ .., 0x07]) => {
+                let code = std::str::from_utf8(digits).ok().and_then(|d| d.parse().ok());
+                if code.is_some() {
+                    self.exit_code = code;
+                    self.held.clear();
+                    return;
+                }
+                false
+            }
+            Some(digits) => digits.len() <= 3 && digits.iter().all(u8::is_ascii_digit),
+        };
+        if possible {
+            return;
+        }
+        // The mark's first byte appears only once in it, so of the bytes held only
+        // the newest can start another report.
+        let keep = usize::from(byte == EXIT_MARK[0]);
+        let rest = self.held.split_off(self.held.len() - keep);
+        let _ = self.out.write_all(&self.held);
+        let _ = self.out.flush();
+        self.held = rest;
     }
 
     pub fn read(&mut self, offset: u64, _size: u8) -> u64 {
@@ -156,8 +201,7 @@ impl Pl011 {
         match offset {
             Self::DR => {
                 let byte = value as u8;
-                let _ = self.out.write_all(&[byte]);
-                let _ = self.out.flush();
+                self.show(byte);
                 if !self.marker.is_empty() && !self.marked {
                     self.tx_tail.push_back(byte);
                     while self.tx_tail.len() > self.marker.len() {
@@ -215,6 +259,58 @@ mod tests {
         assert!(p.marked());
         tx(&mut p, "\nmore output"); // stays latched
         assert!(p.marked());
+    }
+
+    #[derive(Clone, Default)]
+    struct Console(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Console {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(b)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn report(code: &str) -> String {
+        format!("{}{code}\x07", std::str::from_utf8(EXIT_MARK).unwrap())
+    }
+
+    /// What the console shows for `guest` output, and the exit code taken from it.
+    fn shown(guest: &str) -> (String, Option<u8>) {
+        let console = Console::default();
+        let mut p = Pl011::new(Box::new(console.clone()));
+        tx(&mut p, guest);
+        let text = String::from_utf8(console.0.lock().unwrap().clone()).unwrap();
+        (text, p.exit_code())
+    }
+
+    #[test]
+    fn an_exit_report_is_read_and_not_shown() {
+        for code in [0u8, 7, 137, 255] {
+            let guest = format!("out\x1b{}after", report(&code.to_string()));
+            assert_eq!(shown(&guest), ("out\x1bafter".into(), Some(code)));
+        }
+    }
+
+    #[test]
+    fn a_program_cannot_replace_the_report_of_init() {
+        assert_eq!(shown(&format!("{}{}", report("0"), report("3"))).1, Some(3));
+    }
+
+    #[test]
+    fn output_that_only_resembles_a_report_is_shown() {
+        let near = &report("7")[..report("7").len() - 1];
+        for guest in [
+            "\x1b[31mred\x1b[0m\n".to_string(),
+            report(""),
+            report("256"),
+            report("1000"),
+            report("1x"),
+            format!("{near}\n"),
+        ] {
+            assert_eq!(shown(&guest), (guest.clone(), None));
+        }
     }
 
     #[test]

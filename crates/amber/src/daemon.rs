@@ -666,7 +666,7 @@ fn exec_relay(
         let mut hdr = [0u8; 5];
         if let Err(e) = conn.read_exact(&mut hdr) {
             log::warn!("exec_relay: header read ended: {e}");
-            return Ok(-1); // agent closed without an exit frame
+            return Err(io::Error::other("the guest stopped before the command finished"));
         }
         let len = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
         log::debug!("exec_relay: frame tag={} len={len}", hdr[0]);
@@ -1368,17 +1368,7 @@ pub fn exec(template: &str, cmd: &str) -> io::Result<i32> {
                 stderr.write_all(&bytes)?;
                 stderr.flush()?;
             }
-            Some((TAG_REPLY, payload)) => {
-                return match serde_json::from_slice::<Reply>(&payload)? {
-                    Reply::Exit { code } => Ok(code),
-                    Reply::Error { message } => Err(io::Error::other(message)),
-                    Reply::BudgetExceeded { budget, used, requested } => {
-                        Err(io::Error::other(budget_msg(budget, used, requested)))
-                    }
-                    _ => Ok(0),
-                };
-            }
-            _ => return Ok(0),
+            last => return final_code(last),
         }
     }
 }
@@ -1413,18 +1403,23 @@ fn stream_client(req: &Request) -> io::Result<i32> {
                 stdout.write_all(&bytes)?;
                 stdout.flush()?;
             }
-            Some((TAG_REPLY, payload)) => {
-                return match serde_json::from_slice::<Reply>(&payload)? {
-                    Reply::Exit { code } => Ok(code),
-                    Reply::Error { message } => Err(io::Error::other(message)),
-                    Reply::BudgetExceeded { budget, used, requested } => {
-                        Err(io::Error::other(budget_msg(budget, used, requested)))
-                    }
-                    _ => Ok(0),
-                };
-            }
-            _ => return Ok(0),
+            last => return final_code(last),
         }
+    }
+}
+
+/// The exit code carried by the frame that ends a stream.
+fn final_code(frame: Option<(u8, Vec<u8>)>) -> io::Result<i32> {
+    let Some((TAG_REPLY, payload)) = frame else {
+        return Err(io::Error::other("amberd closed the connection"));
+    };
+    match serde_json::from_slice(&payload)? {
+        Reply::Exit { code } => Ok(code),
+        Reply::Error { message } => Err(io::Error::other(message)),
+        Reply::BudgetExceeded { budget, used, requested } => {
+            Err(io::Error::other(budget_msg(budget, used, requested)))
+        }
+        _ => Err(io::Error::other("unexpected reply")),
     }
 }
 
@@ -1780,6 +1775,22 @@ mod tests {
         assert_eq!(fork_vsock_base(7, "vm1"), fork_vsock_base(7, "vm1"));
         assert_ne!(fork_vsock_base(7, "vm1"), fork_vsock_base(7, "vm2"));
         assert!(fork_vsock_base(7, "vm1").contains("vm1"));
+    }
+
+    #[test]
+    fn a_stream_cut_short_is_not_a_success() {
+        assert!(final_code(None).is_err());
+        let exit = serde_json::to_vec(&Reply::Exit { code: 7 }).unwrap();
+        assert_eq!(final_code(Some((TAG_REPLY, exit))).unwrap(), 7);
+    }
+
+    #[test]
+    fn a_guest_that_stops_before_the_exit_frame_is_an_error() {
+        let (mut agent, mut conn) = UnixStream::pair().unwrap();
+        let (mut client, _out) = UnixStream::pair().unwrap();
+        agent.write_all(&[1, 2, 0, 0, 0, b'h', b'i']).unwrap();
+        agent.shutdown(Shutdown::Write).unwrap();
+        assert!(exec_relay(&mut conn, &mut client, "true", b"").is_err());
     }
 
     #[test]

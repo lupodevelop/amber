@@ -10,6 +10,9 @@
 | `amber fork [-i] <dir>` | Start a copy of a template; `-i` attaches your terminal |
 | `amber restore <dir>` | Resume a snapshot where it stopped |
 
+`run` and `exec` return the command's exit code, or 128 plus the signal's number if
+a signal ended it. If the guest stops before the command ends, they return 1.
+
 `exec` and `fork` need the daemon. A name refers to a template in
 [`amber.toml`](configuration.md). An image can also be the path of a file written
 by `docker save`.

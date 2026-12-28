@@ -27,6 +27,10 @@ echo "== boot =="
 out="$("$BIN" run "$IMG" -- echo __AMBER_OK__ 2>/dev/null)"
 echo "$out" | grep -q __AMBER_OK__ && ok "boot + run echo" || bad "boot + run echo"
 
+"$BIN" run "$IMG" -- sh -c 'exit 7' >/dev/null 2>&1
+rc=$?
+[ "$rc" -eq 7 ] && ok "run returns the exit code" || bad "run returns the exit code (got $rc)"
+
 echo "== network =="
 out="$("$BIN" run "$IMG" -- wget -qO- http://example.com 2>/dev/null)"
 echo "$out" | grep -qi "Example Domain" && ok "outbound TCP + DNS by name" || bad "outbound TCP + DNS by name"
