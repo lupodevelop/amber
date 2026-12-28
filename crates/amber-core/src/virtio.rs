@@ -722,8 +722,11 @@ impl BalloonDevice {
     const REPORTING_VQ: usize = 2;
     // Balloon page-frame numbers are in 4 KiB units, regardless of guest page size.
     const BALLOON_PAGE: u64 = 4096;
-    // macOS: mark pages reusable and immediately drop them from the resident set.
-    const MADV_FREE_REUSABLE: i32 = 7;
+    /// The advice that takes pages out of the process's memory right away.
+    #[cfg(target_os = "macos")]
+    const DISCARD: i32 = libc::MADV_FREE_REUSABLE;
+    #[cfg(not(target_os = "macos"))]
+    const DISCARD: i32 = libc::MADV_DONTNEED;
 
     pub fn new(target_pages: Arc<AtomicU64>, config_dirty: Arc<AtomicBool>) -> Self {
         Self { target_pages, config_dirty }
@@ -736,11 +739,34 @@ impl BalloonDevice {
         }
     }
 
-    fn madvise(ram: &GuestRam, gpa: u64, len: usize) {
-        if let Some(p) = ram.host_ptr_at(gpa, len) {
-            unsafe { libc::madvise(p as *mut libc::c_void, len, Self::MADV_FREE_REUSABLE) };
+    /// Give the host pages that lie entirely in `[start, end)` back to the host.
+    fn discard(ram: &GuestRam, start: u64, end: u64) {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let Some((start, end)) = whole_pages(start, end, page) else { return };
+        // One page at a time: on macOS a longer range of a running guest is accepted
+        // but stays charged to the process.
+        for addr in (start..end).step_by(page as usize) {
+            let Some(p) = ram.host_ptr_at(addr, page as usize) else { return };
+            unsafe { libc::madvise(p.cast(), page as usize, Self::DISCARD) };
         }
     }
+}
+
+/// The part of `[start, end)` made of whole pages. A host page can be larger than a
+/// guest one, and the rest of a partly covered page is still in use by the guest.
+fn whole_pages(start: u64, end: u64, page: u64) -> Option<(u64, u64)> {
+    let start = start.checked_next_multiple_of(page)?;
+    let end = end - end % page;
+    (start < end).then_some((start, end))
+}
+
+/// The address ranges covered by a list of balloon page numbers, in any order.
+fn page_runs(pfns: &mut [u32]) -> impl Iterator<Item = (u64, u64)> + '_ {
+    pfns.sort_unstable();
+    pfns.chunk_by(|a, b| b - a <= 1).map(|run| {
+        let (first, last) = (run[0] as u64, run[run.len() - 1] as u64);
+        (first * BalloonDevice::BALLOON_PAGE, (last + 1) * BalloonDevice::BALLOON_PAGE)
+    })
 }
 
 impl VirtioDevice for BalloonDevice {
@@ -782,17 +808,17 @@ impl VirtioDevice for BalloonDevice {
             // guest is handing back; drop the backing host pages.
             Self::INFLATE_VQ => {
                 for b in bufs {
-                    let n = b.len / 4;
-                    for i in 0..n as u64 {
-                        let pfn = ram.read_u32(b.addr.wrapping_add(4 * i)) as u64;
-                        Self::madvise(ram, pfn.wrapping_mul(Self::BALLOON_PAGE), Self::BALLOON_PAGE as usize);
+                    let mut pfns: Vec<u32> =
+                        (0..b.len as u64 / 4).map(|i| ram.read_u32(b.addr + 4 * i)).collect();
+                    for (start, end) in page_runs(&mut pfns) {
+                        Self::discard(ram, start, end);
                     }
                 }
             }
             // Reporting: each descriptor is a range of free guest RAM.
             Self::REPORTING_VQ => {
                 for b in bufs {
-                    Self::madvise(ram, b.addr, b.len as usize);
+                    Self::discard(ram, b.addr, b.addr + b.len as u64);
                 }
             }
             // Deflate (and anything else): the guest is taking pages back; they
@@ -1297,6 +1323,50 @@ mod tests {
         assert_eq!(report, 0);
     }
 
+    #[test]
+    fn only_host_pages_given_up_entirely_are_discarded() {
+        const HOST: u64 = 16384;
+        assert_eq!(whole_pages(HOST, HOST + 4096, HOST), None);
+        assert_eq!(whole_pages(4096, HOST, HOST), None);
+        assert_eq!(whole_pages(4096, 3 * HOST + 4096, HOST), Some((HOST, 3 * HOST)));
+        assert_eq!(whole_pages(HOST, 2 * HOST, HOST), Some((HOST, 2 * HOST)));
+        assert_eq!(whole_pages(u64::MAX - 1, u64::MAX, HOST), None);
+    }
+
+    #[test]
+    fn balloon_pages_join_into_runs_in_any_order() {
+        let mut pfns = [9, 4, 7, 5, 6, 5, u32::MAX];
+        let runs: Vec<_> = page_runs(&mut pfns).map(|(s, e)| (s >> 12, e >> 12)).collect();
+        assert_eq!(runs, [(4, 8), (9, 10), (u32::MAX as u64, 1 << 32)]);
+        assert_eq!(page_runs(&mut []).count(), 0);
+    }
+
+    #[test]
+    fn inflating_keeps_the_rest_of_the_guest_memory() {
+        let m = ram();
+        let r = m.ram();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let per_host = page / BalloonDevice::BALLOON_PAGE;
+        let first = (BASE + 0x2_0000) / BalloonDevice::BALLOON_PAGE;
+        let (gone, kept) = (first * BalloonDevice::BALLOON_PAGE, BASE + 0x2_0000 + page);
+        r.write(gone, &vec![0xaa; 2 * page as usize]);
+        for i in 0..per_host {
+            r.write_u32(DATA + 4 * i, (first + i) as u32);
+        }
+        let mut bal = BalloonDevice::new(Default::default(), Default::default());
+        let list = Buf { addr: DATA, len: 4 * per_host as u32, writable: false };
+        VirtioDevice::handle(&mut bal, BalloonDevice::INFLATE_VQ, &r, &[list]);
+
+        let mut after = vec![0; page as usize];
+        r.read(kept, &mut after);
+        assert!(after.iter().all(|&b| b == 0xaa));
+        // Linux drops the pages at once; macOS may keep the old contents for a while.
+        if cfg!(target_os = "linux") {
+            r.read(gone, &mut after);
+            assert!(after.iter().all(|&b| b == 0));
+        }
+    }
+
     // ---- snapshot capture / restore ----
 
     #[test]
@@ -1386,6 +1456,17 @@ mod proofs {
         for b in &bufs {
             assert!(b.len <= MAX_DESC_LEN);
             assert!(b.len == 0 || ram.in_range(b.addr, b.len as usize));
+        }
+    }
+
+    /// Whatever range the guest gives up, only pages inside it are discarded.
+    #[kani::proof]
+    fn a_discarded_page_was_given_up_entirely() {
+        let (start, end): (u64, u64) = (kani::any(), kani::any());
+        let page = if kani::any() { 4096 } else { 16384 };
+        if let Some((s, e)) = whole_pages(start, end, page) {
+            assert!(start <= s && s < e && e <= end);
+            assert!(s % page == 0 && e % page == 0);
         }
     }
 
