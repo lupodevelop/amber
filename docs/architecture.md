@@ -1,111 +1,57 @@
 # Architecture
 
-How the pieces fit. This is the design as built, not a plan.
+amber is a virtual machine monitor: it asks the operating system for a virtual
+CPU and provides everything else the guest sees, such as memory, disk and network.
 
-## The seam
+## One core, two backends
 
-`amber-core` is the VMM and names no hypervisor. It owns the boot path (kernel and
-DTB into guest RAM), the device model (PL011 UART, virtio-mmio block/rng/net/
-balloon/vsock), the snapshot format, and the vcpu run loop. It talks to the
-hardware only through two traits, `Hypervisor` and `Vcpu` (in
-`amber-core/src/hypervisor.rs`).
+`amber-core` contains the boot code, the devices, the snapshot format and the
+loop that runs the CPUs. It reaches the hardware through two traits, `Hypervisor`
+and `Vcpu`, so all of this is written once.
 
-Two crates implement those traits:
+| Crate | Purpose |
+| --- | --- |
+| `amber-core` | The monitor, independent of the operating system |
+| `amber-hvf` | macOS backend, on Hypervisor.framework |
+| `amber-kvm` | Linux backend, on KVM |
+| `amber-net` | The host side of the guest's network |
+| `amber-image` | Downloads images and packs them for the guest |
+| `amber-proto` | Messages between the daemon and its clients |
+| `amber-tui` | The dashboard |
+| `ambervm` | The `amber` command and the daemon |
 
-- `amber-hvf` wraps Apple's Hypervisor.framework. macOS only.
-- `amber-kvm` wraps Linux KVM through the rust-vmm `kvm-ioctls` crate. Linux only.
+On Linux the kernel provides the interrupt controller and the timer. On macOS the
+built-in interrupt controller cannot be saved and restored with a working timer,
+so `amber-hvf` implements its own, a GICv2. Snapshots on macOS depend on it.
 
-Each links only on its host; `amber-core` depends on neither. The `amber` binary
-picks the backend at build time by target OS. The point of the seam is that the
-run loop, device emulation, and snapshot code are written once and run on both.
+## From image to machine
 
-## What differs between the backends
-
-On KVM the kernel provides the interrupt controller (in-kernel vGICv3), the
-architected timer, and PSCI. The backend is thin: it forwards register state and
-device-attribute banks, nothing more.
-
-On macOS there is no in-kernel GIC that can be saved and restored with a working
-timer, so `amber-hvf` emulates a GICv2 in userspace (the "software GIC", the
-default build). This is what makes snapshot, restore, and fork work on Apple
-Silicon at all. It also needs one extra mechanism: a low-rate preemption thread
-forces periodic vcpu exits so the emulated timer interrupt can be injected even
-while the guest spins in a compute loop. KVM needs none of this; its timer is the
-kernel's.
-
-The `Hypervisor` trait carries this difference as default-no-op methods (`kick`,
-`set_yield`, `capture_gic`, and so on). KVM overrides what it needs; HVF overrides
-more.
-
-## The run loop
-
-`amber-core/src/vm.rs` is the backend-neutral loop. It loads the kernel and DTB,
-creates the vcpus, applies any CPU template, locks the process down, and then runs
-each vcpu until exit. An exit is one of:
-
-- MMIO: dispatched to the PL011 or a virtio device by address. A device with no
-  backing address reads as zero and drops writes.
-- WFI / idle: the vcpu parks until the timer is due or a device wakes it.
-- Shutdown or fault: the loop ends.
-
-The primary vcpu runs on the calling thread; each secondary (SMP) runs on its own
-thread and parks inside `Vcpu::run` until the guest brings it up with PSCI CPU_ON.
-Device state lives behind a `Mutex` shared across those threads.
+1. The image's layers are downloaded, checked against their digests and merged
+   into one directory.
+2. The result is packed into a read-only squashfs file, cached by image id.
+3. The guest boots amber's own kernel, mounts that file under a writable layer
+   kept in memory, and runs the command.
 
 ## The daemon
 
-HVF allows one VM per process, and that per-process boundary is also the isolation
-boundary, so amber does not host VMs inside one long-lived process. `amberd`
-(`amber serve`) owns a unix control socket and a registry, and spawns one child
-`amber __vm` process per VM. The client commands (`run`, `exec`, `ps`, `rm`,
-`pause`, and so on) talk to it over that socket.
-
-The daemon also keeps a warm pool: pre-staged, paused forks of a template that a
-fork or exec can hand off in milliseconds instead of spawning cold. Admission
-control sums each VM's reserved RAM against `[fleet].ram_budget` and refuses or
-evicts to stay under it.
+macOS allows one virtual machine per process, and a process is also a good
+isolation boundary. So the daemon does not run machines itself: it starts one
+child process for each, and clients talk to it over a Unix socket. It keeps the
+memory budget and a pool of copies ready for `amber fork`.
 
 ## Lockdown
 
-Before the first guest instruction, each VM process drops privileges. Everything
-it needs is already open (guest RAM, the disk fd, the control channel, the vsock
-listener), so it gives up the ability to acquire anything new: no exec or fork,
-the filesystem read-only except a snapshot destination, and no network unless the
-VM actually has a net device.
+Before the guest runs its first instruction, its process gives up what it no
+longer needs. It cannot start programs. It cannot write files, except in the
+directory of a requested snapshot. It cannot use the network unless the guest has
+a network device. macOS enforces this with a seatbelt profile, Linux with seccomp
+and Landlock.
 
-The policy is platform-agnostic (`amber-core/src/lockdown.rs`); the mechanism is
-per-OS. macOS uses a seatbelt profile. Linux uses a seccomp-bpf filter (deny
-execve, and socket when the VM has no network) plus Landlock (confine writes to
-the allowed paths), with `no_new_privs` set. If a guest escapes into the VMM, it
-lands in a process that cannot spawn a shell, write outside its sandbox, or open a
-socket.
+A guest that breaks out of its virtual machine still finds itself in that process.
 
 ## Untrusted input
 
-The guest is treated as hostile. The code that parses guest-controlled data, the
-virtio descriptor walkers (`virtio.rs`) and the vsock packet parser (`vsock.rs`),
-bounds-checks every length and index against guest RAM and never trusts a
-descriptor's claimed size. Those parsers are fuzzed (`fuzz/`, `make fuzz`). The
-daemon's frame reader caps frame length before allocating.
-
-## Map
-
-```text
-amber-core/src/
-  vm.rs          the run loop, SMP, snapshot capture, lockdown wiring
-  hypervisor.rs  the Hypervisor/Vcpu seam
-  virtio.rs      virtio-mmio transport + blk/rng/balloon devices
-  net.rs         virtio-net device (host side behind a NetBackend)
-  vsock.rs       virtio-vsock device, bridged to host unix sockets
-  bus.rs         the PL011 UART
-  snapshot.rs    the on-disk snapshot format
-  memory.rs      guest RAM (mmap, CoW restore, bounds-checked access)
-  dtb.rs         device tree
-  loader.rs      kernel image placement
-  lockdown.rs    seccomp/Landlock/seatbelt policy
-amber-hvf/       HVF backend + software GICv2
-amber-kvm/       KVM backend + vGICv3 save/restore
-amber-net/       smoltcp netstack backend
-amber-image/     OCI pull, flatten, squashfs pack, cpio
-amber/           CLI + amberd
-```
+Everything a guest sends is treated as hostile. Lengths and addresses are checked
+against the guest's memory before use, and queues have a fixed limit. The parsers
+are fuzzed, and [Kani](https://github.com/model-checking/kani) proves the bounds
+checks for every input within a small model of memory and queues.
