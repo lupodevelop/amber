@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- `amber run` takes `-p`, `--vcpus`, `--ram` and `--no-net` for each VM.
+- `AMBER_NET=none amber template` builds a template with no network. It was ignored
+  before, so rebuild templates that relied on it.
+- `amber-tui` is a live dashboard for the running VMs.
+- `amber logs -f` follows a VM's output.
+- Downloads in the guest are no longer corrupted when it reads slowly.
+- Images are checked against their digests, and a layer without one is refused.
+- An image can no longer change the mode of a host directory, and images with
+  read-only directories work.
+- Guests can no longer reach private networks unless `AMBER_NET_ALLOW_PRIVATE=1`
+  is set. The host itself and cloud metadata addresses are always refused.
+- A guest can no longer make the host queue unlimited network or vsock data.
+- The install script checks the release's checksums.
+- Building needs Rust 1.101, and the package is now called `ambervm`.
+
 ## 0.2.0
 
 - `amber fork` now assigns each forked VM a host-side vsock UDS base and returns
