@@ -49,8 +49,12 @@ pub enum Request {
         #[serde(default)]
         opts: RunOpts,
     },
-    /// Stream a VM's captured log.
+    /// Send a VM's captured log so far, then close. One-shot, for `amber logs`.
     Logs { id: String },
+    /// Attach to a detached VM's console: the backlog, then every byte as it is
+    /// printed, until the VM exits or the client leaves. `TAG_STDIN` frames from
+    /// the client are typed into the guest.
+    Attach { id: String },
     /// List live VMs.
     List,
     /// Report the fleet RAM budget and usage.
@@ -74,6 +78,12 @@ pub enum Request {
     Kill { id: String },
     /// Stop the daemon.
     Shutdown,
+    /// The daemon's RSS samples for every live VM: one series each, oldest first,
+    /// at `HISTORY_INTERVAL_SECS` apart. The daemon samples whether or not anyone
+    /// is watching, so a client that starts late still gets the backlog.
+    History,
+    /// Templates from the manifest and the warm-pool state behind them.
+    Templates,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -102,6 +112,10 @@ pub enum Reply {
     Ok,
     /// A structured error.
     Error { message: String },
+    /// RSS samples per VM id, in bytes, oldest first.
+    History { series: Vec<(String, Vec<u64>)>, interval_secs: u64 },
+    /// Manifest templates and their warm pools.
+    Templates { templates: Vec<TemplateInfo>, pool_target: usize },
 }
 
 /// Per-VM options a client may set at launch. They apply to that VM alone;
@@ -177,6 +191,18 @@ impl std::str::FromStr for PortMap {
     }
 }
 
+/// A template from `amber.toml`, plus how many warm forks are staged for it.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TemplateInfo {
+    pub name: String,
+    pub image: String,
+    /// Per-VM RAM ceiling in bytes, as the template declares it.
+    pub ram_bytes: u64,
+    pub vcpus: u32,
+    /// Warm forks currently staged and waiting in the pool.
+    pub warm: usize,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct VmInfo {
     pub id: String,
@@ -195,6 +221,9 @@ pub struct VmInfo {
     #[serde(default)]
     pub ports: Vec<PortMap>,
 }
+
+/// How often the daemon samples each VM's RSS for [`Request::History`].
+pub const HISTORY_INTERVAL_SECS: u64 = 1;
 
 /// Current Unix time in whole seconds.
 pub fn now_secs() -> u64 {

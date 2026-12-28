@@ -66,9 +66,9 @@ jobs:
       # seccomp/Landlock paths), so clippy them here.
       - run: rustup toolchain install
       - name: clippy linux-only code (warnings are errors)
-        run: cargo clippy -p ambervm -p amber-kvm --all-targets -- -D warnings
+        run: cargo clippy -p ambervm -p amber-tui -p amber-kvm --all-targets -- -D warnings
       - name: build amber
-        run: cargo build -p ambervm
+        run: cargo build -p ambervm -p amber-tui
       - name: deny exec + writes (default policy)
         run: ./target/debug/amber __lockdown-probe | grep -q LOCKDOWN_OK
       - name: grant the allowed dir + network

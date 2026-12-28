@@ -3,6 +3,7 @@
 # instead of a bare `cargo build` and you can't forget the re-sign.
 
 BIN := target/release/amber
+TUI := target/release/amber-tui
 ENTITLEMENTS := amber.entitlements
 
 .PHONY: build sign release test test-int lint fuzz check-linux install uninstall kernel clean
@@ -15,14 +16,16 @@ PREFIX ?= $(HOME)/.local
 install: build
 	mkdir -p "$(PREFIX)/lib/amber" "$(PREFIX)/bin"
 	cp "$(BIN)" "$(PREFIX)/lib/amber/amber"
+	cp "$(TUI)" "$(PREFIX)/lib/amber/amber-tui"
 	rm -rf "$(PREFIX)/lib/amber/assets"
 	cp -R assets "$(PREFIX)/lib/amber/assets"
 	codesign -f --entitlements $(ENTITLEMENTS) -s - "$(PREFIX)/lib/amber/amber"
 	ln -sf "$(PREFIX)/lib/amber/amber" "$(PREFIX)/bin/amber"
+	ln -sf "$(PREFIX)/lib/amber/amber-tui" "$(PREFIX)/bin/amber-tui"
 	@echo "installed: $(PREFIX)/bin/amber (ensure $(PREFIX)/bin is on PATH)"
 
 uninstall:
-	rm -rf "$(PREFIX)/lib/amber" "$(PREFIX)/bin/amber"
+	rm -rf "$(PREFIX)/lib/amber" "$(PREFIX)/bin/amber" "$(PREFIX)/bin/amber-tui"
 	@echo "removed amber from $(PREFIX)"
 
 # Fuzz the guest→host parsers (untrusted-input attack surface). Needs nightly +
@@ -41,8 +44,8 @@ check-linux:
 	docker run --rm -v "$(PWD):/work" -w /work rust:bookworm bash -euc '\
 	  rustup toolchain install >/dev/null 2>&1; \
 	  export CARGO_TARGET_DIR=/work/target-linux; \
-	  cargo clippy -p ambervm -p amber-kvm --all-targets -- -D warnings; \
-	  cargo test -p amber-core; \
+	  cargo clippy -p ambervm -p amber-tui -p amber-kvm --all-targets -- -D warnings; \
+	  cargo test -p amber-core -p amber-proto -p amber-tui; \
 	  cargo build -q -p ambervm; \
 	  /work/target-linux/debug/amber __lockdown-probe | grep -q LOCKDOWN_OK; \
 	  /work/target-linux/debug/amber __lockdown-probe "$$(mktemp -d)" | grep -q LOCKDOWN_OK; \
