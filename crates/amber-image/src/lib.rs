@@ -142,7 +142,7 @@ pub fn build(reference: &str, cache_dir: &Path, refresh: bool) -> Result<Built> 
     flatten::flatten(&layers, &rootfs)?;
     pack::pack_squashfs(&rootfs, &base_tmp)?;
     std::fs::rename(&base_tmp, &base)?;
-    let _ = std::fs::remove_dir_all(&rootfs);
+    let _ = flatten::remove_tree(&rootfs);
 
     let json = serde_json::to_string(&config).map_err(|e| Error::Json(e.to_string()))?;
     std::fs::write(&cfg_path, json)?;
@@ -192,7 +192,7 @@ fn build_local(tar_path: &str, cache_dir: &Path) -> Result<Built> {
     flatten::flatten(&layers, &rootfs)?;
     pack::pack_squashfs(&rootfs, &base_tmp)?;
     std::fs::rename(&base_tmp, &base)?;
-    let _ = std::fs::remove_dir_all(&rootfs);
+    let _ = flatten::remove_tree(&rootfs);
 
     let json = serde_json::to_string(&config).map_err(|e| Error::Json(e.to_string()))?;
     std::fs::write(bases.join(format!("{id}.json")), json)?;
