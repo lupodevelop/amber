@@ -66,6 +66,10 @@ fn main() -> ExitCode {
         Some("exec") => cmd_exec(&args),
         Some("fork") => cmd_fork(&args),
         Some("boot") => cmd_boot(&args),
+        Some("-V") | Some("--version") => {
+            println!("amber {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Some("help") | Some("-h") | Some("--help") | None => {
             print_help(&mut std::io::stdout());
             ExitCode::SUCCESS
@@ -85,7 +89,7 @@ fn print_help(w: &mut impl std::io::Write) {
         "\
 amber — fast, isolated microVM sandboxes on Apple Silicon
 
-usage: amber <command> [args]
+usage: amber <command> [args]  |  amber --version
 
   run & exec
     run [-d] [opts] <image|template> [-- <argv>]

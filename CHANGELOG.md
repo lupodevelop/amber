@@ -13,6 +13,7 @@
   interrupted. Rebuild templates and restart the daemon to get this.
 - `amber-tui` is a live dashboard for the running VMs.
 - `amber logs -f` follows a VM's output.
+- `amber --version` prints the version.
 - Downloads in the guest are no longer corrupted when it reads slowly.
 - Restored and forked VMs on macOS keep their SIMD registers. A computation in
   progress could give wrong results before.
