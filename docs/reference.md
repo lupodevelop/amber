@@ -62,8 +62,8 @@ AMBER_DISK=data.img amber run alpine:3 -- sh -c 'date >> /data/log; cat /data/lo
 
 Creating a formatted disk needs Docker.
 
-Do not attach the same writable disk to two machines at once: nothing prevents
-it, and it corrupts the filesystem.
+A writable disk belongs to one machine at a time, and a second one that asks for it
+does not start. Any number of machines can share a disk attached with `:ro`.
 
 ## Environment variables
 

@@ -10,7 +10,7 @@
 
 use crate::memory::GuestRam;
 use crate::{Error, Result};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -527,6 +527,9 @@ impl BlkDevice {
     const S_UNSUPP: u8 = 2;
     /// VIRTIO_BLK_F_RO (bit 5): tells the guest the device is read-only.
     const F_RO: u32 = 1 << 5;
+    /// VIRTIO_BLK_F_FLUSH (bit 9): without it the guest assumes a write is
+    /// durable once acknowledged, and never sends a flush.
+    const F_FLUSH: u32 = 1 << 9;
 
     /// Open a read-only backing image (the squashfs root).
     pub fn open(path: &Path) -> Result<Self> {
@@ -538,12 +541,23 @@ impl BlkDevice {
         Self::open_with(path, true)
     }
 
+    /// The lock lasts as long as the open file, so it goes away with the VM even
+    /// if that is killed. A writer excludes everyone else, readers share.
     fn open_with(path: &Path, writable: bool) -> Result<Self> {
         let disk = std::fs::OpenOptions::new()
             .read(true)
             .write(writable)
             .open(path)
             .map_err(|e| Error::Device(format!("open {}: {e}", path.display())))?;
+        let locked = if writable { disk.try_lock() } else { disk.try_lock_shared() };
+        match locked {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(Error::Device(format!("{} is in use by another VM", path.display())))
+            }
+            // Some network filesystems have no locks: the disk is still usable.
+            Err(TryLockError::Error(e)) => log::warn!("cannot lock {}: {e}", path.display()),
+        }
         let bytes = disk
             .metadata()
             .map_err(|e| Error::Device(format!("stat disk: {e}")))?
@@ -571,10 +585,10 @@ impl VirtioDevice for BlkDevice {
     }
 
     fn device_features(&self, sel: u32) -> u32 {
-        if sel == 0 && !self.writable {
-            Self::F_RO
-        } else {
-            0
+        match (sel, self.writable) {
+            (0, true) => Self::F_FLUSH,
+            (0, false) => Self::F_RO,
+            _ => 0,
         }
     }
 
@@ -629,14 +643,19 @@ impl VirtioDevice for BlkDevice {
             Self::T_OUT if self.writable => {
                 rate(&mut self.limit, false);
                 let mut offset = sector.wrapping_mul(SECTOR);
-                let mut ok = true;
+                let total: u64 = data.iter().filter(|b| !b.writable).map(|b| b.len as u64).sum();
+                // A write past the end would grow the host file.
+                let mut ok = sector
+                    .checked_mul(SECTOR)
+                    .and_then(|start| start.checked_add(total))
+                    .is_some_and(|end| end <= self.capacity_sectors * SECTOR);
                 for b in data.iter().filter(|b| !b.writable) {
-                    let mut d = vec![0u8; b.len as usize];
-                    ram.read(b.addr, &mut d);
-                    if self.disk.write_all_at(&d, offset).is_err() {
-                        ok = false;
+                    if !ok {
                         break;
                     }
+                    let mut d = vec![0u8; b.len as usize];
+                    ram.read(b.addr, &mut d);
+                    ok = self.disk.write_all_at(&d, offset).is_ok();
                     offset = offset.wrapping_add(b.len as u64);
                 }
                 if ok { Self::S_OK } else { Self::S_IOERR }
@@ -1272,10 +1291,61 @@ mod tests {
     fn blk_advertises_ro_feature_only_when_readonly() {
         let path = tmp("blk-feat.img");
         std::fs::write(&path, vec![0u8; 512]).unwrap();
-        let ro = BlkDevice::open(&path).unwrap();
-        let rw = BlkDevice::open_writable(&path).unwrap();
-        assert_eq!(ro.device_features(0) & BlkDevice::F_RO, BlkDevice::F_RO);
-        assert_eq!(rw.device_features(0) & BlkDevice::F_RO, 0);
+        let ro = |d: BlkDevice| d.device_features(0) & BlkDevice::F_RO != 0;
+        assert!(ro(BlkDevice::open(&path).unwrap()));
+        assert!(!ro(BlkDevice::open_writable(&path).unwrap()));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn blk_writable_disk_has_a_single_user() {
+        let path = tmp("blk-lock.img");
+        std::fs::write(&path, vec![0u8; 512]).unwrap();
+        let first = BlkDevice::open_writable(&path).unwrap();
+        assert!(BlkDevice::open_writable(&path).is_err(), "second writer");
+        assert!(BlkDevice::open(&path).is_err(), "reader next to a writer");
+        drop(first);
+        let reader = BlkDevice::open(&path).unwrap();
+        let other = BlkDevice::open(&path).expect("readers share the disk");
+        assert!(BlkDevice::open_writable(&path).is_err(), "writer next to readers");
+        drop((reader, other));
+        BlkDevice::open_writable(&path).expect("free again");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn blk_offers_flush_only_when_writable() {
+        let path = tmp("blk-flush.img");
+        std::fs::write(&path, vec![0u8; 512]).unwrap();
+        let flush = |d: BlkDevice| d.device_features(0) & BlkDevice::F_FLUSH != 0;
+        assert!(flush(BlkDevice::open_writable(&path).unwrap()));
+        assert!(!flush(BlkDevice::open(&path).unwrap()));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn blk_write_past_the_end_is_refused() {
+        let path = tmp("blk-end.img");
+        std::fs::write(&path, vec![0u8; 1024]).unwrap();
+        let mut blk = BlkDevice::open_writable(&path).unwrap();
+        let m = ram();
+        let r = m.ram();
+        let bufs = [
+            Buf { addr: DATA, len: 16, writable: false },
+            Buf { addr: DATA + 16, len: 512, writable: false },
+            Buf { addr: DATA + 16 + 512, len: 1, writable: true },
+        ];
+        let mut write = |sector: u64| {
+            r.write_u32(DATA, BlkDevice::T_OUT);
+            r.write(DATA + 8, &sector.to_le_bytes());
+            blk.handle(0, &r, &bufs);
+            r.read_u32(DATA + 16 + 512) as u8
+        };
+        assert_eq!(write(1), BlkDevice::S_OK, "last sector");
+        for sector in [2, 1 << 30, u64::MAX / SECTOR + 1, u64::MAX] {
+            assert_eq!(write(sector), BlkDevice::S_IOERR, "sector {sector}");
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 1024, "the file did not grow");
         std::fs::remove_file(&path).ok();
     }
 
