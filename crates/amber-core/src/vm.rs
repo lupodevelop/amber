@@ -56,8 +56,8 @@ pub struct VmConfig {
     /// squashfs base). None means no block device.
     pub disk: Option<PathBuf>,
     /// Data disks attached after the root (`/dev/vdb`, `/dev/vdc`, …) as
-    /// `(path, writable)`; writes persist to the backing files. A `run`-time
-    /// feature, separate from the snapshot/template model (root-only).
+    /// `(path, writable)`; writes persist to the backing files. A snapshot can
+    /// only be taken with read-only ones.
     pub data_disks: Vec<(PathBuf, bool)>,
     /// virtio-vsock: the host Unix-socket base path for the guest↔host channel,
     /// if enabled. The guest gets CID 3.
@@ -118,6 +118,8 @@ pub struct Vm {
     paused: bool,
     snapshot: Option<SnapshotReq>,
     disk_path: Option<PathBuf>,
+    /// Read-only data disks, by absolute path, for the snapshot to record.
+    data_disks: Vec<PathBuf>,
     /// CPU template applied to each vcpu before a fresh boot (none on restore —
     /// the snapshot already carries the masked registers).
     cpu_template: Option<String>,
@@ -137,6 +139,14 @@ impl Vm {
     /// DTB is deferred to `run`, because its interrupt-controller node depends on
     /// the GIC the backend creates.
     pub fn prepare(cfg: &VmConfig, net: Option<Box<dyn crate::net::NetBackend>>) -> Result<Self> {
+        // The snapshot's RAM caches a mounted disk's contents. Once the disk changes,
+        // a guest restored from it would write stale metadata back and corrupt it.
+        if cfg.snapshot.is_some() && cfg.data_disks.iter().any(|(_, writable)| *writable) {
+            return Err(crate::Error::Snapshot(
+                "cannot snapshot a VM with a writable data disk; attach it with :ro".into(),
+            ));
+        }
+        let mut data_disks = Vec::new();
         let mem = GuestMemory::new(layout::RAM_BASE, cfg.mem_size)?;
 
         let kernel = loader::load_kernel(&mem, &cfg.kernel)?;
@@ -158,7 +168,9 @@ impl Vm {
             let dev = if *writable {
                 BlkDevice::open_writable(path)?
             } else {
-                BlkDevice::open(path)?
+                let dev = BlkDevice::open(path)?;
+                data_disks.push(path.canonicalize().unwrap_or_else(|_| path.clone()));
+                dev
             };
             virtio.push(VirtioDev::new(i, Box::new(dev)));
         }
@@ -189,6 +201,7 @@ impl Vm {
             paused: false,
             snapshot: cfg.snapshot.clone(),
             disk_path: cfg.disk.clone(),
+            data_disks,
             cpu_template: cfg.cpu_template.clone(),
             restore: None,
             entry: kernel.entry,
@@ -220,6 +233,10 @@ impl Vm {
         if let Some(path) = &loaded.meta.disk {
             let i = virtio.len();
             virtio.push(VirtioDev::new(i, Box::new(BlkDevice::open(std::path::Path::new(path))?)));
+        }
+        for path in &loaded.meta.data_disks {
+            let i = virtio.len();
+            virtio.push(VirtioDev::new(i, Box::new(BlkDevice::open(path)?)));
         }
         let i = virtio.len();
         virtio.push(VirtioDev::new(i, Box::new(RngDevice::open()?)));
@@ -270,6 +287,7 @@ impl Vm {
             paused: false,
             snapshot: None,
             disk_path: loaded.meta.disk.clone().map(PathBuf::from),
+            data_disks: loaded.meta.data_disks.clone(),
             cpu_template: None,
             restore: Some(loaded),
             entry: 0,
@@ -313,6 +331,7 @@ impl Vm {
             paused,
             snapshot,
             disk_path,
+            data_disks,
             cpu_template,
             restore,
             entry,
@@ -466,6 +485,7 @@ impl Vm {
         let mem = &mem;
         let snapshot = snapshot.as_ref();
         let disk_path = disk_path.as_deref();
+        let data_disks = &data_disks[..];
         let started = std::time::Instant::now();
 
         let balloon = &balloon;
@@ -593,7 +613,8 @@ impl Vm {
                         let has_vsock = v.iter().any(|d| d.mmio.device_id() == 19);
                         drop(v);
                         crate::snapshot::write(
-                            &req.dir, mem, &cpus, &gic, disk_path, gic_kind, &dev, has_net, has_vsock,
+                            &req.dir, mem, &cpus, &gic, disk_path, data_disks, gic_kind, &dev, has_net,
+                            has_vsock,
                         )?;
                         log::info!("snapshot captured to {} ({} vcpus)", req.dir.display(), cpus.len());
                         return Ok(false);
@@ -991,7 +1012,7 @@ mod tests {
             pl011: vec![],
             virtio: (0..virtio_count).map(|_| VirtioDevState::default()).collect(),
         };
-        snapshot::write(dir, &mem, std::slice::from_ref(&cpu), &[], None, None, &dev, net, vsock)
+        snapshot::write(dir, &mem, std::slice::from_ref(&cpu), &[], None, &[], None, &dev, net, vsock)
             .unwrap();
     }
 
@@ -1016,6 +1037,45 @@ mod tests {
         write_snapshot(&dir, false, false, 4);
         let r = Vm::restore_from(&dir, None, None);
         assert!(matches!(r, Err(crate::Error::Snapshot(_))), "count mismatch must error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_snapshot_with_a_writable_data_disk_is_refused() {
+        let mut cfg = VmConfig {
+            data_disks: vec![("data.img".into(), true)],
+            snapshot: Some(SnapshotReq { after: std::time::Duration::ZERO, dir: "snap".into(), marker: None }),
+            ..VmConfig::default()
+        };
+        let refused = |cfg: &VmConfig| {
+            let err = Vm::prepare(cfg, None).err().unwrap().to_string();
+            err.contains("writable data disk")
+        };
+        assert!(refused(&cfg));
+
+        // Either one alone gets as far as the kernel, which is missing here.
+        cfg.data_disks[0].1 = false;
+        assert!(!refused(&cfg));
+        cfg.data_disks[0].1 = true;
+        cfg.snapshot = None;
+        assert!(!refused(&cfg));
+    }
+
+    #[test]
+    fn restore_reattaches_the_data_disks() {
+        let dir = snap_dir("data-disk");
+        // Captured: data disk + rng + balloon.
+        write_snapshot(&dir, false, false, 3);
+        let image = dir.join("data.img");
+        std::fs::write(&image, [0u8; 512]).unwrap();
+        let path = dir.join("meta.json");
+        let mut meta: snapshot::Meta = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        meta.data_disks = vec![image.clone()];
+        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert!(Vm::restore_from(&dir, None, None).is_ok());
+
+        std::fs::remove_file(&image).unwrap();
+        assert!(Vm::restore_from(&dir, None, None).is_err(), "the disk is gone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
