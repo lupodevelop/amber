@@ -46,7 +46,11 @@ rc=$?
 # Copy-in: a tar piped to exec must reach the command's stdin.
 ci="$(printf 'hello-copyin' | "$BIN" exec "$TMP/tpl" -- 'cat' 2>/dev/null)"
 [ "$ci" = "hello-copyin" ] && ok "exec forwards piped stdin" || bad "exec stdin (got '$ci')"
-# Footgun: an inherited but idle stdin must NOT hang exec (poll grace, then empty).
+late="$( (sleep 1; echo late) | "$BIN" exec "$TMP/tpl" -- 'cat' 2>/dev/null)"
+[ "$late" = "late" ] && ok "exec forwards stdin that starts late" || bad "exec late stdin (got '$late')"
+size="$(head -c 20000000 /dev/zero | "$BIN" exec "$TMP/tpl" -- 'wc -c' 2>/dev/null)"
+[ "$size" = "20000000" ] && ok "exec forwards 20 MB of stdin" || bad "exec large stdin (got '$size')"
+# Footgun: an inherited but idle stdin must NOT hang exec.
 rm -f "$TMP/fifo"; mkfifo "$TMP/fifo"; exec 7<>"$TMP/fifo"
 fg="$("$BIN" exec "$TMP/tpl" -- 'echo no-hang' <&7 2>/dev/null)"
 exec 7>&-; rm -f "$TMP/fifo"

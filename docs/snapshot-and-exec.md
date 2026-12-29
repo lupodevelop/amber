@@ -34,7 +34,9 @@ To get a result out, have the command write it to standard output:
 tar -C ./project -cf - . | amber exec ./box -- 'tar -xf - && sh build.sh >&2 && cat out.bin' > out.bin
 ```
 
-The input is limited to 16 MB and must be ready when the command starts.
+The input is passed on as it arrives, while the command runs, and has no size limit.
+Templates made by 0.2.0 or older take at most 16 MB, ready when the command starts:
+rebuild them.
 
 ## Fork a template
 

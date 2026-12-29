@@ -8,6 +8,9 @@
 - `amber run` returns the command's exit code; it was always 0. `amber exec` no longer
   returns 0 for a command that was killed or cut short. Rebuild templates to get the
   signal's number instead of 255.
+- `amber exec` passes its input to the command as it arrives, with no size limit. Input
+  over 16 MB, or that started late, was lost before. The command also stops if `exec` is
+  interrupted. Rebuild templates and restart the daemon to get this.
 - `amber-tui` is a live dashboard for the running VMs.
 - `amber logs -f` follows a VM's output.
 - Downloads in the guest are no longer corrupted when it reads slowly.

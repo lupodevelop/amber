@@ -6,9 +6,12 @@
 //! the template is restored for an `exec`, it dials the host over AF_VSOCK, reads
 //! one command, runs it under `sh -c`, and streams the result back framed:
 //!
-//!   host -> agent:  [len: u32-le][command bytes]
+//!   host -> agent:  [len: u32-le][command bytes], then the command's stdin:
+//!                   [len: u32-le][bytes] in one piece, or len = u32::MAX and
+//!                   [len: u32-le][bytes] chunks up to an empty one
 //!   agent -> host:  [tag: u8][len: u32-le][payload]   repeated
-//!                   tag 1 = stdout, 2 = stderr, 3 = exit (payload = rc i32-le)
+//!                   tag 0 = this agent takes chunks (empty, sent first),
+//!                   1 = stdout, 2 = stderr, 3 = exit (payload = rc i32-le)
 //!
 //! stdout and stderr are distinct streams and the exit code is a structured
 //! frame — no in-band marker to misparse, and binary output passes through clean.
@@ -85,6 +88,11 @@ fn read_n(r: &mut impl Read, n: usize) -> Vec<u8> {
     buf
 }
 
+/// Read a u32-le length; 0 on EOF.
+fn read_len(r: &mut impl Read) -> u32 {
+    read_n(r, 4).try_into().map_or(0, u32::from_le_bytes)
+}
+
 /// Copy `tag`-framed chunks from a child pipe to the host until EOF.
 fn pump(mut pipe: impl Read, sock: Arc<Mutex<File>>, tag: u8) {
     let mut buf = [0u8; 16 * 1024];
@@ -108,25 +116,16 @@ fn main() {
         Some(fd) => unsafe { File::from_raw_fd(fd) },
         None => dial_host(),
     };
+    let mut host = conn.try_clone().expect("clone the host connection");
     let sock = Arc::new(Mutex::new(conn));
+    write_frame(&sock, 0, b"");
 
-    // Read the command, then an stdin blob: each is [u32-le len][bytes]. The blob
-    // (e.g. a tar of the caller's repo) is fed to the command's stdin, so the host
-    // can copy files in: `tar c repo | amber exec … -- 'tar x; run tests'`.
-    let (cmd, input) = {
-        let mut g = sock.lock().unwrap();
-        let clen = u32::from_le_bytes(read_n(&mut *g, 4).try_into().unwrap_or([0; 4])) as usize;
-        let cmd = read_n(&mut *g, clen);
-        let ilen = u32::from_le_bytes(read_n(&mut *g, 4).try_into().unwrap_or([0; 4])) as usize;
-        let input = read_n(&mut *g, ilen);
-        (cmd, input)
-    };
-
-    let stdin_mode = if input.is_empty() { Stdio::null() } else { Stdio::piped() };
+    let clen = read_len(&mut host);
+    let cmd = read_n(&mut host, clen as usize);
     let mut child = match Command::new("sh")
         .arg("-c")
         .arg(std::ffi::OsStr::from_bytes(&cmd))
-        .stdin(stdin_mode)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -138,12 +137,22 @@ fn main() {
         }
     };
 
-    // Feed the input blob to the command's stdin on its own thread (it may exceed
-    // the pipe buffer, and the command consumes it while running), then close it.
-    let h_in = child.stdin.take().map(|mut sin| {
-        std::thread::spawn(move || {
-            let _ = sin.write_all(&input);
-        })
+    // The input arrives while the command runs, and may outlast it: this thread is
+    // not joined. What the command does not read is dropped.
+    let mut sin = child.stdin.take().unwrap();
+    std::thread::spawn(move || {
+        let len = read_len(&mut host);
+        if len != u32::MAX {
+            let _ = sin.write_all(&read_n(&mut host, len as usize));
+            return;
+        }
+        loop {
+            let chunk = match read_len(&mut host) {
+                0 => break,
+                len => read_n(&mut host, len as usize),
+            };
+            let _ = sin.write_all(&chunk);
+        }
     });
 
     let out = child.stdout.take().unwrap();
@@ -154,9 +163,6 @@ fn main() {
     let h_err = std::thread::spawn(move || pump(err, se, 2));
     let _ = h_out.join();
     let _ = h_err.join();
-    if let Some(h) = h_in {
-        let _ = h.join();
-    }
 
     // A command killed by a signal reports 128 plus its number, as a shell does.
     let rc = child.wait().map_or(-1, |s| s.code().unwrap_or(128 + s.signal().unwrap_or(0)));

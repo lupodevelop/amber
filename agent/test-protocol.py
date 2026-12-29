@@ -7,7 +7,8 @@ import os, socket, struct, subprocess, sys
 AGENT = sys.argv[1] if len(sys.argv) > 1 else \
     "/agent/target/aarch64-unknown-linux-musl/release/amber-agent"
 
-def run(cmd, blob):
+# `blob` goes in one piece, `chunks` one at a time, `end` closes the input.
+def run(cmd, blob=None, chunks=(), end=True):
     host, child = socket.socketpair()
     proc = subprocess.Popen(
         [AGENT],
@@ -17,7 +18,16 @@ def run(cmd, blob):
     )
     child.close()  # the agent holds the other end now
 
-    host.sendall(struct.pack('<I', len(cmd)) + cmd + struct.pack('<I', len(blob)) + blob)
+    block = lambda b: struct.pack('<I', len(b)) + b
+    host.sendall(block(cmd))
+    if blob is not None:
+        host.sendall(block(blob))
+    else:
+        host.sendall(struct.pack('<I', 0xffffffff))
+        for c in chunks:
+            host.sendall(block(c))
+        if end:
+            host.sendall(block(b''))
 
     host.settimeout(10)
     buf = b''
@@ -53,5 +63,14 @@ ok = out == b'in-blob end\n' and err == b'err-line\n' and rc == 7
 _, _, killed = run(b'kill -9 $$', b'')
 print("KILLED RC", killed)
 ok = ok and killed == 128 + 9
+# input in chunks, larger than the pipe buffer.
+chunks = [bytes([i]) * 65536 for i in range(8)]
+out, _, rc = run(b'cat', chunks=chunks)
+print("CHUNKS", len(out), "RC", rc)
+ok = ok and out == b''.join(chunks) and rc == 0
+# a command ends without waiting for input that never comes, or that it ignores.
+_, _, rc = run(b'exit 5', chunks=chunks, end=False)
+print("OPEN INPUT RC", rc)
+ok = ok and rc == 5
 print("AGENT_PROTOCOL_OK" if ok else "AGENT_PROTOCOL_FAIL")
 sys.exit(0 if ok else 1)
