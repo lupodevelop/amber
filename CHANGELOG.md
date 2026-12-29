@@ -31,6 +31,8 @@
   attach it with `:ro`. Sharing it corrupted the filesystem.
 - `fsync` on a data disk now reaches the host's storage, so it takes longer.
 - A guest can no longer grow a data disk's file by writing past its end.
+- A VM that fails to start no longer leaves a zombie process or keeps its share of
+  the RAM budget.
 - The install script checks the release's checksums.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 

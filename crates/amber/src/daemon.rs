@@ -249,17 +249,30 @@ fn rss_bytes(pid: u32) -> u64 {
     }
 }
 
+/// A VM's place in the registry, and so its share of the budget. Dropping it gives
+/// both back; whoever supervises the VM holds it until the process is reaped.
+struct Slot {
+    reg: Registry,
+    id: String,
+    kill: Arc<AtomicBool>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.reg.locked().remove(&self.id);
+    }
+}
+
 /// Atomically admit and reserve a slot for a new VM, or refuse to protect the
 /// budget. The check and the registry insert happen under one lock so concurrent
-/// admissions can't both pass and overcommit. Returns the reserved `(id, kill)`
-/// (the entry's pid is 0 until the child is spawned), or `(budget, used,
-/// requested)` on refusal.
+/// admissions can't both pass and overcommit. The entry's pid is 0 until the child
+/// is spawned. A refusal returns `(budget, used, requested)`.
 fn reserve(
     reg: &Registry,
     counter: &AtomicU64,
     reference: &str,
     opts: &RunOpts,
-) -> std::result::Result<(String, Arc<AtomicBool>), (u64, u64, u64)> {
+) -> std::result::Result<Slot, (u64, u64, u64)> {
     // File I/O for the manifest stays outside the lock. An explicit cap from the
     // client wins over the template's, and is what admission counts.
     let requested = opts.ram_bytes().unwrap_or_else(|| vm_ram_bytes(reference));
@@ -296,7 +309,7 @@ fn reserve(
             rss_history: Default::default(),
         },
     );
-    Ok((id, kill))
+    Ok(Slot { reg: reg.clone(), id, kill })
 }
 
 /// Evict one warm-pool worker to free its budget reservation: pull an id from the
@@ -326,7 +339,7 @@ fn reserve_with_evict(
     pool: &Pool,
     reference: &str,
     opts: &RunOpts,
-) -> std::result::Result<(String, Arc<AtomicBool>), (u64, u64, u64)> {
+) -> std::result::Result<Slot, (u64, u64, u64)> {
     loop {
         match reserve(reg, counter, reference, opts) {
             Ok(ok) => return Ok(ok),
@@ -386,8 +399,9 @@ fn spawn_paused(
     template: &str,
     vsock: Option<&str>,
 ) -> io::Result<String> {
-    let (id, kill) = reserve(reg, counter, template, &RunOpts::default())
+    let slot = reserve(reg, counter, template, &RunOpts::default())
         .map_err(|_| io::Error::other("RAM budget exceeded"))?;
+    let id = slot.id.clone();
 
     let dir = logs_dir();
     std::fs::create_dir_all(&dir)?;
@@ -411,20 +425,8 @@ fn spawn_paused(
     };
     cmd.env("AMBER_VSOCK", &base);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(err);
-    let (mut ctl_host, ctl_child) = match attach_control(&mut cmd) {
-        Ok(p) => p,
-        Err(e) => {
-            reg.locked().remove(&id);
-            return Err(e);
-        }
-    };
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            reg.locked().remove(&id);
-            return Err(e);
-        }
-    };
+    let (mut ctl_host, ctl_child) = attach_control(&mut cmd)?;
+    let mut child = cmd.spawn()?;
     drop(ctl_child);
     let pid = child.id();
     let cout = child.stdout.take();
@@ -441,8 +443,9 @@ fn spawn_paused(
     // This is the warming cost, paid ahead of any fork request.
     let mut ready = [0u8; 1];
     if io::Read::read_exact(&mut ctl_host, &mut ready).is_err() {
-        reg.locked().remove(&id);
         let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&base);
         return Err(io::Error::other("worker failed to warm"));
     }
     if let Some(e) = reg.locked().get_mut(&id) {
@@ -453,16 +456,13 @@ fn spawn_paused(
         e.vsock = Some(base.clone());
     }
 
-    let reg2 = reg.clone();
     let pool2 = pool.clone();
-    let id2 = id.clone();
     let tmpl2 = template.to_string();
     thread::spawn(move || {
         let never = AtomicBool::new(false);
-        let _ = supervise(&mut child, &kill, &never);
-        reg2.locked().remove(&id2);
+        let _ = supervise(&mut child, &slot.kill, &never);
         if let Some(v) = pool2.locked().get_mut(&tmpl2) {
-            v.retain(|x| x != &id2);
+            v.retain(|x| x != &slot.id);
         }
         // SIGKILL skips the guest's Drop, so drop the host-side socket ourselves.
         let _ = std::fs::remove_file(&base);
@@ -1139,13 +1139,15 @@ fn start_detached(
     if let Some(message) = port_conflict(&reg, &opts) {
         return write_reply(&mut stream, &Reply::Error { message });
     }
-    let (id, kill) = match reserve_with_evict(&reg, &counter, &pool, &reference, &opts) {
+    let slot = match reserve_with_evict(&reg, &counter, &pool, &reference, &opts) {
         Ok(x) => x,
         Err((budget, used, requested)) => {
             write_reply(&mut stream, &Reply::BudgetExceeded { budget, used, requested })?;
             return Ok(());
         }
     };
+
+    let id = slot.id.clone();
 
     let dir = logs_dir();
     std::fs::create_dir_all(&dir)?;
@@ -1155,20 +1157,8 @@ fn start_detached(
 
     let mut cmd = vm_command(&reference, &argv, &opts)?;
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(err);
-    let (ctl_host, ctl_child) = match attach_control(&mut cmd) {
-        Ok(p) => p,
-        Err(e) => {
-            reg.locked().remove(&id);
-            return Err(e);
-        }
-    };
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            reg.locked().remove(&id); // release the reservation
-            return Err(e);
-        }
-    };
+    let (ctl_host, ctl_child) = attach_control(&mut cmd)?;
+    let mut child = cmd.spawn()?;
     drop(ctl_child); // only the child holds its end now
     set_runtime(&reg, &id, child.id(), ctl_host);
     if let (Some(out), Some(keys)) = (child.stdout.take(), child.stdin.take()) {
@@ -1184,12 +1174,9 @@ fn start_detached(
     }
 
     // Background supervisor: reap on exit or kill, then deregister.
-    let reg2 = reg.clone();
-    let id2 = id.clone();
     thread::spawn(move || {
         let never = AtomicBool::new(false);
-        let _ = supervise(&mut child, &kill, &never);
-        reg2.locked().remove(&id2);
+        let _ = supervise(&mut child, &slot.kill, &never);
     });
 
     write_reply(&mut stream, &Reply::Started { id, vsock: None })?;
@@ -1220,7 +1207,7 @@ fn run_one_shot(
     if let Some(message) = port_conflict(&reg, &opts) {
         return write_reply(&mut stream, &Reply::Error { message });
     }
-    let (id, kill) = match reserve_with_evict(&reg, &counter, &pool, &reference, &opts) {
+    let slot = match reserve_with_evict(&reg, &counter, &pool, &reference, &opts) {
         Ok(x) => x,
         Err((budget, used, requested)) => {
             write_reply(&mut stream, &Reply::BudgetExceeded { budget, used, requested })?;
@@ -1228,26 +1215,17 @@ fn run_one_shot(
         }
     };
 
+    // Before the spawn: failing after it would leave the process unsupervised.
+    let (mut to_client, mut from_client) = (stream.try_clone()?, stream.try_clone()?);
+
     // Spawn the per-VM worker process (same binary, internal subcommand).
     let mut cmd = vm_command(&reference, &argv, &opts)?;
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
-    let (ctl_host, ctl_child) = match attach_control(&mut cmd) {
-        Ok(p) => p,
-        Err(e) => {
-            reg.locked().remove(&id);
-            return Err(e);
-        }
-    };
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            reg.locked().remove(&id); // release the reservation
-            return Err(e);
-        }
-    };
+    let (ctl_host, ctl_child) = attach_control(&mut cmd)?;
+    let mut child = cmd.spawn()?;
     drop(ctl_child); // only the child holds its end now
-    set_runtime(&reg, &id, child.id(), ctl_host);
+    set_runtime(&reg, &slot.id, child.id(), ctl_host);
 
     // `client_gone` is set when either relay sees the client disconnect, so the
     // supervisor below kills an otherwise-orphaned VM.
@@ -1257,7 +1235,6 @@ fn run_one_shot(
 
     // stdout: child -> client.
     let h_out = {
-        let mut w = stream.try_clone()?;
         let gone = client_gone.clone();
         thread::spawn(move || {
             let Some(mut out) = cout else { return };
@@ -1266,7 +1243,7 @@ fn run_one_shot(
                 match out.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if write_frame(&mut w, TAG_STDOUT, &buf[..n]).is_err() {
+                        if write_frame(&mut to_client, TAG_STDOUT, &buf[..n]).is_err() {
                             gone.store(true, Ordering::Relaxed);
                             break;
                         }
@@ -1278,12 +1255,11 @@ fn run_one_shot(
 
     // stdin: client -> child. EOF/error here means the client is gone.
     let h_in = {
-        let mut r = stream.try_clone()?;
         let gone = client_gone.clone();
         thread::spawn(move || {
             let Some(mut cin) = cin else { return };
             loop {
-                match read_frame(&mut r) {
+                match read_frame(&mut from_client) {
                     Ok(Some((TAG_STDIN, payload))) => {
                         if cin.write_all(&payload).and_then(|_| cin.flush()).is_err() {
                             break;
@@ -1301,8 +1277,8 @@ fn run_one_shot(
 
     // Supervise: exit on guest shutdown, or kill the child if asked (rm) or if the
     // client disconnected.
-    let code = supervise(&mut child, &kill, &client_gone);
-    reg.locked().remove(&id);
+    let code = supervise(&mut child, &slot.kill, &client_gone);
+    drop(slot);
 
     // Tell the client, then close the socket so the relay threads unblock and join.
     let _ = write_reply(&mut stream, &Reply::Exit { code });
@@ -1631,8 +1607,20 @@ mod tests {
     fn an_explicit_ram_cap_is_what_admission_counts() {
         let reg: Registry = Arc::new(Mutex::new(HashMap::new()));
         let opts = RunOpts { ram_mib: Some(64), ..Default::default() };
-        let (id, _) = reserve(&reg, &AtomicU64::new(0), "alpine:3", &opts).unwrap();
-        assert_eq!(reg.locked()[&id].info.ram_bytes, 64 << 20);
+        let slot = reserve(&reg, &AtomicU64::new(0), "alpine:3", &opts).unwrap();
+        assert_eq!(reg.locked()[&slot.id].info.ram_bytes, 64 << 20);
+    }
+
+    #[test]
+    fn a_vm_that_fails_to_start_gives_its_ram_back() {
+        let reg: Registry = Default::default();
+        let start = || -> io::Result<()> {
+            let _slot = reserve(&reg, &AtomicU64::new(0), "alpine:3", &RunOpts::default()).unwrap();
+            assert_eq!(reg.locked().len(), 1);
+            Err(io::Error::other("no space for the log"))
+        };
+        assert!(start().is_err());
+        assert!(reg.locked().is_empty());
     }
 
     #[test]
@@ -1648,9 +1636,9 @@ mod tests {
     fn a_port_promised_to_a_booting_vm_is_taken() {
         let reg: Registry = Arc::new(Mutex::new(HashMap::new()));
         let opts = RunOpts { ports: vec!["8080:80".parse().unwrap()], ..Default::default() };
-        let (id, _) = reserve(&reg, &AtomicU64::new(0), "alpine:3", &opts).unwrap();
+        let slot = reserve(&reg, &AtomicU64::new(0), "alpine:3", &opts).unwrap();
         let again = RunOpts { ports: vec!["8080:443".parse().unwrap()], ..Default::default() };
-        assert!(port_conflict(&reg, &again).unwrap().contains(&id));
+        assert!(port_conflict(&reg, &again).unwrap().contains(&slot.id));
     }
 
     /// A console whose guest is `cat`: it prints back whatever is typed.
