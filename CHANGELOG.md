@@ -51,6 +51,8 @@
 - `amber exec` passes several arguments on as they are, so `-- sh -c "echo a b"` works.
   Put pipes and other shell syntax in a single argument.
 - The install script checks the release's checksums.
+- The Claude plugin downloads amber on macOS again. With the system's bash it stopped
+  before the download.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 
 ## 0.2.0
