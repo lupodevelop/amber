@@ -45,8 +45,8 @@ then the path of its vsock socket. The daemon keeps some copies ready, so this i
 faster than `exec`; set how many with `pool_size` in
 [`amber.toml`](configuration.md).
 
-A copy made this way stops after about five seconds unless a program on the host
-answers its agent on that socket.
+A copy made this way runs until `amber rm`. Copies of templates made by 0.2.0 or
+older stop after about five seconds: rebuild them.
 
 ## Talk to a guest over vsock
 
