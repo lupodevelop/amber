@@ -43,7 +43,8 @@ const MAX_PACKET: usize = HDR_LEN + BUF_ALLOC as usize;
 const MAX_REPLIES: usize = if cfg!(kani) { 1 } else { 1024 };
 /// Connections open at a time. Each holds a file descriptor of the host.
 const MAX_CONNS: usize = if cfg!(test) { 16 } else { 256 };
-/// `OP_SHUTDOWN` flags: the sender will neither receive nor send any more.
+/// `OP_SHUTDOWN` flags: the sender will send no more, or neither receive nor send.
+const SHUTDOWN_SEND: u32 = 2;
 const SHUTDOWN_BOTH: u32 = 3;
 /// Data packets one connection may queue per pump. The guest's credit alone is no
 /// bound (it can advertise 4 GiB), and a per-connection cap keeps one busy stream
@@ -142,7 +143,11 @@ struct Conn {
     to_host: VecDeque<u8>,
     /// True once the connection is established (RESPONSE exchanged).
     up: bool,
-    /// Peer (host) closed its side; flush `to_host` then drop.
+    /// The host will send no more.
+    host_eof: bool,
+    /// The guest will send no more: pass that on once `to_host` is flushed.
+    guest_eof: bool,
+    /// Nothing more goes to the guest; flush `to_host` then drop.
     host_done: bool,
     /// The guest closed it, and waits for a reset once `to_host` is flushed.
     guest_done: bool,
@@ -207,12 +212,19 @@ impl VsockDevice {
         p[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         p[28..30].copy_from_slice(&TYPE_STREAM.to_le_bytes());
         p[30..32].copy_from_slice(&op.to_le_bytes());
-        let flags = if op == OP_SHUTDOWN { SHUTDOWN_BOTH } else { 0 };
-        p[32..36].copy_from_slice(&flags.to_le_bytes());
+        // flags = 0
         p[36..40].copy_from_slice(&BUF_ALLOC.to_le_bytes());
         p[40..44].copy_from_slice(&fwd_cnt.to_le_bytes());
         p[HDR_LEN..].copy_from_slice(payload);
         self.rx.push_back(p);
+    }
+
+    /// Tell the guest which directions of a connection are over.
+    fn send_shutdown(&mut self, guest_port: u32, host_port: u32, flags: u32, fwd_cnt: u32) {
+        self.send(guest_port, host_port, OP_SHUTDOWN, fwd_cnt, &[]);
+        if let Some(p) = self.rx.back_mut() {
+            p[32..36].copy_from_slice(&flags.to_le_bytes());
+        }
     }
 
     /// Answer a guest packet, unless too many answers are already waiting.
@@ -236,6 +248,7 @@ impl VsockDevice {
         let dst_port = u32::from_le_bytes(pkt[20..24].try_into().unwrap()); // host port
         let len = u32::from_le_bytes(pkt[24..28].try_into().unwrap()) as usize;
         let op = u16::from_le_bytes(pkt[30..32].try_into().unwrap());
+        let flags = u32::from_le_bytes(pkt[32..36].try_into().unwrap());
         let buf_alloc = u32::from_le_bytes(pkt[36..40].try_into().unwrap());
         let fwd_cnt = u32::from_le_bytes(pkt[40..44].try_into().unwrap());
         let payload = &pkt[HDR_LEN..HDR_LEN + len.min(pkt.len() - HDR_LEN)];
@@ -276,6 +289,8 @@ impl VsockDevice {
                             fwd_cnt: 0,
                             to_host: VecDeque::new(),
                             up: true,
+                            host_eof: false,
+                            guest_eof: false,
                             host_done: false,
                             guest_done: false,
                         });
@@ -309,6 +324,11 @@ impl VsockDevice {
                 self.reply(gp, hp, OP_CREDIT_UPDATE, fwd);
             }
             OP_CREDIT_UPDATE => {} // window already refreshed above
+            OP_SHUTDOWN if flags & SHUTDOWN_BOTH != SHUTDOWN_BOTH => {
+                if let Some(i) = self.find(gp, hp) {
+                    self.conns[i].guest_eof |= flags & SHUTDOWN_SEND != 0;
+                }
+            }
             OP_SHUTDOWN | OP_RST => {
                 if let Some(i) = self.find(gp, hp) {
                     // Drop once any queued host writes are flushed.
@@ -341,6 +361,8 @@ impl VsockDevice {
                 fwd_cnt: 0,
                 to_host: VecDeque::new(),
                 up: false,
+                host_eof: false,
+                guest_eof: false,
                 host_done: false,
                 guest_done: false,
             });
@@ -369,10 +391,14 @@ impl VsockDevice {
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(_) => {
+                        self.conns[idx].to_host.clear();
                         self.conns[idx].host_done = true;
                         break;
                     }
                 }
+            }
+            if self.conns[idx].guest_eof && self.conns[idx].to_host.is_empty() {
+                let _ = self.conns[idx].stream.shutdown(std::net::Shutdown::Write);
             }
             if credit_changed && self.conns[idx].up {
                 let (gp, hp, fwd) =
@@ -382,7 +408,7 @@ impl VsockDevice {
 
             // Host→guest bytes, bounded by the guest's credit window and the rx
             // buffer it posted (max_payload).
-            if self.conns[idx].up {
+            if self.conns[idx].up && !self.conns[idx].host_eof {
                 for _ in 0..MAX_RW_BURST {
                     let window = self.conns[idx].guest_window() as usize;
                     let take = window.min(max_payload);
@@ -392,7 +418,12 @@ impl VsockDevice {
                     let mut buf = vec![0u8; take];
                     match self.conns[idx].stream.read(&mut buf) {
                         Ok(0) => {
-                            self.conns[idx].host_done = true;
+                            let c = &mut self.conns[idx];
+                            c.host_eof = true;
+                            let (gp, hp, fwd) = (c.guest_port, c.host_port, c.fwd_cnt);
+                            if !c.guest_eof && !c.host_done {
+                                self.send_shutdown(gp, hp, SHUTDOWN_SEND, fwd);
+                            }
                             break;
                         }
                         Ok(n) => {
@@ -418,15 +449,19 @@ impl VsockDevice {
         // tell the guest, then drop.
         let mut closed = Vec::new();
         self.conns.retain(|c| {
-            let dead = c.host_done && c.to_host.is_empty();
+            let done = c.host_done || (c.host_eof && c.guest_eof);
+            let dead = done && c.to_host.is_empty();
             if dead {
-                let op = if c.guest_done { OP_RST } else { OP_SHUTDOWN };
-                closed.push((c.guest_port, c.host_port, op, c.fwd_cnt));
+                closed.push((c.guest_port, c.host_port, c.guest_done, c.fwd_cnt));
             }
             !dead
         });
-        for (gp, hp, op, fwd) in closed {
-            self.send(gp, hp, op, fwd, &[]);
+        for (gp, hp, guest_done, fwd) in closed {
+            if guest_done {
+                self.send(gp, hp, OP_RST, fwd, &[]);
+            } else {
+                self.send_shutdown(gp, hp, SHUTDOWN_BOTH, fwd);
+            }
         }
     }
 }
@@ -637,6 +672,12 @@ mod tests {
         assert_eq!(dev.conns[i].to_host.len(), 4, "normal packet should deliver");
     }
 
+    fn guest_shutdown(gp: u32, hp: u32, flags: u32) -> Vec<u8> {
+        let mut p = guest_pkt(gp, hp, OP_SHUTDOWN, 0, b"");
+        p[32..36].copy_from_slice(&flags.to_le_bytes());
+        p
+    }
+
     fn flags(pkt: &[u8]) -> u32 {
         u32::from_le_bytes(pkt[32..36].try_into().unwrap())
     }
@@ -651,16 +692,15 @@ mod tests {
         (dev, b)
     }
 
-    /// Without flags a shutdown closes neither direction, and the guest keeps waiting.
+    /// Without its flag a shutdown means nothing, and the guest keeps waiting.
     #[test]
-    fn a_host_close_shuts_both_directions_in_the_guest() {
+    fn a_guest_sees_the_end_of_the_hosts_data() {
         let (mut dev, mut host) = connected();
         host.write_all(b"bye").unwrap();
         drop(host);
         dev.pump(MAX_RW);
         let sent: Vec<_> = dev.rx.iter().map(|p| (hdr(p).2, flags(p))).collect();
-        assert_eq!(sent, [(OP_RW, 0), (OP_SHUTDOWN, 3)]);
-        assert!(dev.conns.is_empty());
+        assert_eq!(sent, [(OP_RW, 0), (OP_SHUTDOWN, SHUTDOWN_SEND)]);
     }
 
     /// The guest holds a socket it closed until the reset arrives, or for 8 seconds.
@@ -668,13 +708,67 @@ mod tests {
     fn a_guest_close_is_confirmed_with_a_reset() {
         let (mut dev, mut host) = connected();
         dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, b"bye"));
-        dev.on_guest_packet(&guest_pkt(40000, 1024, OP_SHUTDOWN, 0, b""));
+        dev.on_guest_packet(&guest_shutdown(40000, 1024, SHUTDOWN_BOTH));
         dev.pump(MAX_RW);
         let sent: Vec<_> = dev.rx.iter().map(|p| hdr(p).2).collect();
         assert_eq!(sent, [OP_RST]);
         let mut got = Vec::new();
         host.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"bye");
+    }
+
+    /// `echo question | client`: the end of the question is not the end of the answer.
+    #[test]
+    fn a_guest_that_only_stops_sending_still_gets_the_answer() {
+        let (mut dev, mut host) = connected();
+        dev.on_guest_packet(&guest_shutdown(40000, 1024, 1)); // will not receive
+        assert!(!dev.conns[0].guest_eof);
+        dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, b"question"));
+        dev.on_guest_packet(&guest_shutdown(40000, 1024, SHUTDOWN_SEND));
+        dev.pump(MAX_RW);
+        let mut got = Vec::new();
+        host.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"question");
+
+        host.write_all(b"answer").unwrap();
+        drop(host);
+        dev.pump(MAX_RW);
+        dev.pump(MAX_RW);
+        let sent: Vec<_> = dev.rx.iter().map(|p| (hdr(p).2, flags(p))).collect();
+        assert_eq!(sent, [(OP_CREDIT_UPDATE, 0), (OP_RW, 0), (OP_SHUTDOWN, SHUTDOWN_BOTH)]);
+        assert!(dev.conns.is_empty());
+    }
+
+    #[test]
+    fn a_host_that_only_stops_sending_still_gets_the_answer() {
+        let (mut dev, mut host) = connected();
+        host.write_all(b"question").unwrap();
+        host.shutdown(std::net::Shutdown::Write).unwrap();
+        dev.pump(MAX_RW);
+        dev.pump(MAX_RW);
+        let sent: Vec<_> = dev.rx.drain(..).map(|p| (hdr(&p).2, flags(&p))).collect();
+        assert_eq!(sent, [(OP_RW, 0), (OP_SHUTDOWN, SHUTDOWN_SEND)]);
+
+        dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, b"answer"));
+        dev.on_guest_packet(&guest_shutdown(40000, 1024, SHUTDOWN_BOTH));
+        dev.pump(MAX_RW);
+        let mut got = Vec::new();
+        host.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"answer");
+        assert_eq!(dev.rx.iter().map(|p| hdr(p).2).collect::<Vec<_>>(), [OP_RST]);
+        assert!(dev.conns.is_empty());
+    }
+
+    /// Data nobody will read must not keep the connection open.
+    #[test]
+    fn writing_to_a_host_that_left_ends_the_connection() {
+        let (mut dev, host) = connected();
+        drop(host);
+        dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, b"anyone?"));
+        dev.pump(MAX_RW);
+        let last = dev.rx.back().map(|p| (hdr(p).2, flags(p)));
+        assert_eq!(last, Some((OP_SHUTDOWN, SHUTDOWN_BOTH)));
+        assert!(dev.conns.is_empty());
     }
 
     #[test]
@@ -1027,6 +1121,8 @@ mod proofs {
             fwd_cnt: 0,
             to_host: VecDeque::new(),
             up: true,
+            host_eof: false,
+            guest_eof: false,
             host_done: false,
             guest_done: false,
         });
