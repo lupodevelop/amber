@@ -33,6 +33,8 @@
 - A guest can no longer grow a data disk's file by writing past its end.
 - A VM that fails to start no longer leaves a zombie process or keeps its share of
   the RAM budget.
+- `exec` and `fork` count the RAM of the template in the budget, instead of always
+  512 MiB, and stop an idle pooled copy when they need its share.
 - The install script checks the release's checksums.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 

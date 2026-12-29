@@ -178,6 +178,14 @@ fn vm_ram_bytes(target: &str) -> u64 {
         .unwrap_or(DEFAULT_MEM_BYTES)
 }
 
+/// The options of a fork of `template`: its RAM is the size of the snapshot.
+fn fork_opts(template: &str) -> RunOpts {
+    let meta = std::fs::read(std::path::Path::new(template).join("meta.json")).ok();
+    let meta: Option<amber_core::snapshot::Meta> =
+        meta.and_then(|b| serde_json::from_slice(&b).ok());
+    RunOpts { ram_mib: meta.map(|m| m.mem_size.div_ceil(1 << 20)), ..Default::default() }
+}
+
 /// The fleet RAM ceiling from `[fleet].ram_budget`, if set.
 fn ram_budget() -> Option<u64> {
     crate::manifest::Manifest::load()
@@ -393,15 +401,12 @@ fn fork_vsock_base(pid: u32, id: &str) -> String {
 }
 
 fn spawn_paused(
-    reg: &Registry,
-    counter: &AtomicU64,
+    slot: Slot,
     pool: &Pool,
     template: &str,
     vsock: Option<&str>,
 ) -> io::Result<String> {
-    let slot = reserve(reg, counter, template, &RunOpts::default())
-        .map_err(|_| io::Error::other("RAM budget exceeded"))?;
-    let id = slot.id.clone();
+    let (reg, id) = (slot.reg.clone(), slot.id.clone());
 
     let dir = logs_dir();
     std::fs::create_dir_all(&dir)?;
@@ -519,13 +524,18 @@ fn handle_fork(
     let pooled = pool.locked().get_mut(&template).and_then(|v| v.pop());
     let id = match pooled {
         Some(id) => id,
-        None => match spawn_paused(&reg, &counter, &pool, &template, None) {
-            Ok(id) => id,
-            Err(e) => {
-                write_reply(&mut stream, &Reply::Error { message: e.to_string() })?;
-                return Ok(());
+        None => {
+            let slot = match reserve_with_evict(&reg, &counter, &pool, &template, &fork_opts(&template)) {
+                Ok(slot) => slot,
+                Err((budget, used, requested)) => {
+                    return write_reply(&mut stream, &Reply::BudgetExceeded { budget, used, requested });
+                }
+            };
+            match spawn_paused(slot, &pool, &template, None) {
+                Ok(id) => id,
+                Err(e) => return write_reply(&mut stream, &Reply::Error { message: e.to_string() }),
             }
-        },
+        }
     };
 
     // Grab the worker's console pipes before releasing it (paused, so silent until
@@ -583,11 +593,17 @@ fn handle_exec(
     let listener = UnixListener::bind(&listen_path)?;
     listener.set_nonblocking(true)?;
 
-    let id = match spawn_paused(&reg, &counter, &pool, &template, Some(&base_str)) {
+    let staged = reserve_with_evict(&reg, &counter, &pool, &template, &fork_opts(&template))
+        .map_err(|(budget, used, requested)| Reply::BudgetExceeded { budget, used, requested })
+        .and_then(|slot| {
+            spawn_paused(slot, &pool, &template, Some(&base_str))
+                .map_err(|e| Reply::Error { message: e.to_string() })
+        });
+    let id = match staged {
         Ok(id) => id,
-        Err(e) => {
+        Err(refusal) => {
             let _ = std::fs::remove_file(&listen_path);
-            write_reply(&mut stream, &Reply::Error { message: e.to_string() })?;
+            write_reply(&mut stream, &refusal)?;
             let _ = io::copy(&mut stream, &mut io::sink());
             return Ok(());
         }
@@ -801,7 +817,8 @@ fn refill_pool(reg: Registry, counter: Arc<AtomicU64>, pool: Pool, template: Str
     let target = pool_target();
     thread::spawn(move || {
         while pool.locked().get(&template).map_or(0, |v| v.len()) < target {
-            match spawn_paused(&reg, &counter, &pool, &template, None) {
+            let Ok(slot) = reserve(&reg, &counter, &template, &fork_opts(&template)) else { break };
+            match spawn_paused(slot, &pool, &template, None) {
                 Ok(rid) => pool.locked().entry(template.clone()).or_default().push(rid),
                 Err(_) => break,
             }
@@ -1621,6 +1638,18 @@ mod tests {
         };
         assert!(start().is_err());
         assert!(reg.locked().is_empty());
+    }
+
+    #[test]
+    fn a_fork_counts_as_much_ram_as_its_template() {
+        let dir = std::env::temp_dir().join(format!("amber-fork-ram-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = 3 * DEFAULT_MEM_BYTES;
+        let meta = amber_core::snapshot::Meta { mem_size: bytes, ..Default::default() };
+        std::fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert_eq!(fork_opts(dir.to_str().unwrap()).ram_bytes(), Some(bytes));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fork_opts(dir.to_str().unwrap()).ram_bytes(), None, "not a template");
     }
 
     #[test]
