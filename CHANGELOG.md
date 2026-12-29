@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - `amber run` takes `-p`, `--vcpus`, `--ram` and `--no-net` for each VM.
 - `AMBER_NET=none amber template` builds a template with no network. It was ignored
