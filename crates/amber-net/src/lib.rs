@@ -30,7 +30,7 @@ mod smoltcp_backend {
     };
     use std::collections::VecDeque;
     use std::io::{Read, Write};
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -114,6 +114,9 @@ mod smoltcp_backend {
         }
     }
 
+    /// The outcome of a host connection attempt running on its own thread.
+    type Dial = std::sync::mpsc::Receiver<std::io::Result<TcpStream>>;
+
     /// One proxied TCP connection. The guest connects to `ext_ip:ext_port`; we NAT
     /// the destination to the gateway's own IP and a unique `eph` port so smoltcp
     /// accepts it on a socket it owns, and bridge that socket to the host stream.
@@ -125,9 +128,8 @@ mod smoltcp_backend {
         handle: SocketHandle,
         /// The host connection, once it completes. `connecting` carries it from the
         /// connect thread so the vcpu never blocks on a slow or dead destination.
-        host: Option<TcpStream>,
-        connecting: Option<std::sync::mpsc::Receiver<std::io::Result<TcpStream>>>,
-        host_done: bool,
+        host: Option<Host>,
+        connecting: Option<Dial>,
     }
 
     /// A DNS query the gateway forwarded to the host resolver, awaiting its reply
@@ -148,7 +150,7 @@ mod smoltcp_backend {
         /// Inbound (host->guest) port-forwards: host listeners hand accepted
         /// connections here; the netstack dials the guest and we bridge them.
         accepted: Arc<Mutex<VecDeque<(TcpStream, u16)>>>,
-        inbound: Vec<(SocketHandle, TcpStream)>,
+        inbound: Vec<(SocketHandle, Host)>,
         has_listeners: bool,
         next_eph: u16,
         start: std::time::Instant,
@@ -174,36 +176,69 @@ mod smoltcp_backend {
             .unwrap_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53)))
     }
 
-    /// Bridge bytes between a smoltcp socket and its host stream (shared by
-    /// outbound and inbound flows). Returns true once the smoltcp side is Closed.
-    fn bridge(sock: &mut tcp::Socket, host: &mut TcpStream, host_done: &mut bool) {
-        if sock.can_recv() {
-            let _ = sock.recv(|data| {
-                let n = host.write(data).unwrap_or(0);
-                (n, ())
-            });
+    /// The host end of a proxied connection, and which directions are over.
+    struct Host {
+        stream: TcpStream,
+        read_done: bool,
+        write_done: bool,
+    }
+
+    impl Host {
+        fn new(stream: TcpStream) -> Self {
+            let _ = stream.set_nonblocking(true);
+            Host { stream, read_done: false, write_done: false }
         }
-        if sock.can_send() && !*host_done {
+    }
+
+    /// Bridge bytes between a smoltcp socket and its host stream (shared by
+    /// outbound and inbound flows), and pass each side's close on to the other.
+    fn bridge(sock: &mut tcp::Socket, host: &mut Host) {
+        if sock.can_recv() {
+            let written = sock.recv(|data| match host.stream.write(data) {
+                Ok(n) => (n, Ok(())),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (0, Ok(())),
+                Err(e) => (0, Err(e)),
+            });
+            if let Ok(Err(_)) = written {
+                // Nobody will take the guest's data any more: reset its connection.
+                sock.abort();
+                return;
+            }
+        }
+        use tcp::State::{CloseWait, Closing, LastAck, TimeWait};
+        let guest_closed = matches!(sock.state(), CloseWait | Closing | LastAck | TimeWait);
+        if guest_closed && !sock.can_recv() && !host.write_done {
+            host.write_done = true;
+            let _ = host.stream.shutdown(Shutdown::Write);
+        }
+        if sock.can_send() && !host.read_done {
             // Read no more than the send buffer can take: bytes already read from the
             // host have nowhere else to wait. can_send() means there is room, so an
             // empty read is always EOF.
             let mut buf = [0u8; 32 * 1024];
             let room = (sock.send_capacity() - sock.send_queue()).min(buf.len());
-            match host.read(&mut buf[..room]) {
-                Ok(0) => {
-                    *host_done = true;
-                    sock.close();
-                }
-                Ok(n) => {
+            match host.stream.read(&mut buf[..room]) {
+                Ok(n) if n > 0 => {
                     let _ = sock.send_slice(&buf[..n]);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => {
-                    *host_done = true;
+                _ => {
+                    host.read_done = true;
                     sock.close();
                 }
             }
         }
+    }
+
+    /// Remove a closed socket. One that was aborted keeps its remote endpoint until its
+    /// reset has been sent, and stays until then.
+    fn remove_finished(sockets: &mut SocketSet, handle: SocketHandle) -> bool {
+        let sock = sockets.get::<tcp::Socket>(handle);
+        let finished = sock.state() == tcp::State::Closed && sock.remote_endpoint().is_none();
+        if finished {
+            sockets.remove(handle);
+        }
+        finished
     }
 
     /// (src, dst, src_port, dst_port, syn, ack) of an Ethernet/IPv4/TCP frame.
@@ -318,7 +353,6 @@ mod smoltcp_backend {
         fn accept_inbound(&mut self) {
             let pending: Vec<(TcpStream, u16)> = self.accepted.lock().unwrap().drain(..).collect();
             for (stream, gport) in pending {
-                let _ = stream.set_nonblocking(true);
                 self.next_eph = self.next_eph.wrapping_add(1).max(40000);
                 let eph = self.next_eph;
                 let mut sock = tcp::Socket::new(
@@ -328,7 +362,7 @@ mod smoltcp_backend {
                 let r = sock.connect(self.iface.context(), (IpAddress::Ipv4(GUEST), gport), (IpAddress::Ipv4(GATEWAY), eph));
                 if r.is_ok() {
                     let handle = self.sockets.add(sock);
-                    self.inbound.push((handle, stream));
+                    self.inbound.push((handle, Host::new(stream)));
                 } else {
                     log::debug!("net: inbound dial to guest:{gport} failed: {r:?}");
                 }
@@ -338,17 +372,10 @@ mod smoltcp_backend {
         fn pump_inbound(&mut self) {
             for (handle, host) in &mut self.inbound {
                 let sock = self.sockets.get_mut::<tcp::Socket>(*handle);
-                let mut done = false;
-                bridge(sock, host, &mut done);
+                bridge(sock, host);
             }
             let sockets = &mut self.sockets;
-            self.inbound.retain(|(h, _)| {
-                let dead = sockets.get::<tcp::Socket>(*h).state() == tcp::State::Closed;
-                if dead {
-                    sockets.remove(*h);
-                }
-                !dead
-            });
+            self.inbound.retain(|(h, _)| !remove_finished(sockets, *h));
         }
 
         /// Forward DNS queries the guest sent to the gateway out to the host
@@ -427,6 +454,10 @@ mod smoltcp_backend {
             std::thread::spawn(move || {
                 let _ = tx.send(TcpStream::connect_timeout(&addr, Duration::from_secs(5)));
             });
+            self.open_flow(sport, dst, dport, rx);
+        }
+
+        fn open_flow(&mut self, sport: u16, dst: Ipv4Addr, dport: u16, dial: Dial) {
             self.next_eph = self.next_eph.wrapping_add(1).max(40000);
             let eph = self.next_eph;
             let mut sock = tcp::Socket::new(
@@ -444,8 +475,7 @@ mod smoltcp_backend {
                 eph,
                 handle,
                 host: None,
-                connecting: Some(rx),
-                host_done: false,
+                connecting: Some(dial),
             });
         }
 
@@ -457,30 +487,26 @@ mod smoltcp_backend {
                 if flow.host.is_none() {
                     match flow.connecting.as_ref().map(|rx| rx.try_recv()) {
                         Some(Ok(Ok(s))) => {
-                            let _ = s.set_nonblocking(true);
-                            flow.host = Some(s);
+                            flow.host = Some(Host::new(s));
                             flow.connecting = None;
                         }
                         Some(Ok(Err(_))) | Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                             // Connect failed: tear the guest side down.
                             flow.connecting = None;
-                            flow.host_done = true;
                             sock.abort();
                         }
                         _ => {} // still connecting; leave guest data buffered in smoltcp
                     }
                 }
                 let Some(host) = flow.host.as_mut() else { continue };
-                bridge(sock, host, &mut flow.host_done);
+                bridge(sock, host);
+            }
+            // Frames still queued need their flow to be translated back.
+            if !self.device.tx.lock().unwrap().is_empty() {
+                return;
             }
             let sockets = &mut self.sockets;
-            self.flows.retain(|flow| {
-                let dead = sockets.get::<tcp::Socket>(flow.handle).state() == tcp::State::Closed;
-                if dead {
-                    sockets.remove(flow.handle);
-                }
-                !dead
-            });
+            self.flows.retain(|flow| !remove_finished(sockets, flow.handle));
         }
 
         /// Rewrite a guest->external TCP frame so its destination is the gateway IP
@@ -668,41 +694,65 @@ mod smoltcp_backend {
             assert!(net.poll().is_some());
         }
 
+        /// A guest with a TCP server on port 80, and a host client connected to it.
+        struct Link {
+            net: SmoltcpBackend,
+            device: Bridge,
+            guest: Interface,
+            sockets: SocketSet<'static>,
+            server: SocketHandle,
+            deadline: std::time::Instant,
+        }
+
+        impl Link {
+            fn new() -> (Self, TcpStream) {
+                let net = SmoltcpBackend::new();
+                let mut device = Bridge { rx: Arc::default(), tx: Arc::default() };
+                let mac = EthernetAddress([2, 0, 0, 0, 0, 9]);
+                let config = Config::new(HardwareAddress::Ethernet(mac));
+                let mut guest = Interface::new(config, &mut device, net.now());
+                guest.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(GUEST), 24)).unwrap());
+                let buffer = || tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
+                let mut server = tcp::Socket::new(buffer(), buffer());
+                server.listen(80).unwrap();
+                let mut sockets = SocketSet::new(Vec::new());
+                let server = sockets.add(server);
+
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                net.accepted.lock().unwrap().push_back((listener.accept().unwrap().0, 80));
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                (Link { net, device, guest, sockets, server, deadline }, client)
+            }
+
+            /// Carry frames both ways once, and return the guest's server socket.
+            fn step(&mut self) -> &mut tcp::Socket<'static> {
+                while let Some(frame) = self.net.poll() {
+                    self.device.rx.lock().unwrap().push_back(frame);
+                }
+                self.guest.poll(self.net.now(), &mut self.device, &mut self.sockets);
+                while let Some(frame) = self.device.tx.lock().unwrap().pop_front() {
+                    self.net.send(&frame);
+                }
+                assert!(std::time::Instant::now() < self.deadline, "stalled");
+                self.sockets.get_mut(self.server)
+            }
+        }
+
         /// A guest that reads slower than the host sends keeps the send buffer
         /// nearly full. Every byte must still arrive, in order.
         #[test]
         fn a_slow_guest_receives_every_byte() {
-            let mut net = SmoltcpBackend::new();
-            let mut link = Bridge { rx: Arc::default(), tx: Arc::default() };
-            let config = Config::new(HardwareAddress::Ethernet(EthernetAddress([2, 0, 0, 0, 0, 9])));
-            let mut guest = Interface::new(config, &mut link, net.now());
-            guest.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(GUEST), 24)).unwrap());
-            let mut sockets = SocketSet::new(Vec::new());
-            let buffer = || tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
-            let mut server = tcp::Socket::new(buffer(), buffer());
-            server.listen(80).unwrap();
-            let handle = sockets.add(server);
-
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            net.accepted.lock().unwrap().push_back((listener.accept().unwrap().0, 80));
-
+            let (mut link, mut client) = Link::new();
             // Each word holds its own index, so a gap shows up wherever it falls.
             let sent: Vec<u8> = (0..256 * 1024u32).flat_map(u32::to_le_bytes).collect();
             let data = sent.clone();
             let writer = std::thread::spawn(move || client.write_all(&data));
 
             let mut received = Vec::new();
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
             loop {
-                while let Some(frame) = net.poll() {
-                    link.rx.lock().unwrap().push_back(frame);
-                }
-                guest.poll(net.now(), &mut link, &mut sockets);
-                while let Some(frame) = link.tx.lock().unwrap().pop_front() {
-                    net.send(&frame);
-                }
-                let sock = sockets.get_mut::<tcp::Socket>(handle);
+                let sock = link.step();
                 if sock.can_recv() {
                     let mut chunk = [0u8; 4000];
                     let n = sock.recv_slice(&mut chunk).unwrap();
@@ -710,12 +760,126 @@ mod smoltcp_backend {
                 } else if sock.state() == tcp::State::CloseWait {
                     break;
                 }
-                assert!(std::time::Instant::now() < deadline, "stalled at {} bytes", received.len());
             }
 
             writer.join().unwrap().unwrap();
             assert_eq!(received.len(), sent.len());
             assert!(received == sent, "bytes arrived out of order");
+        }
+
+        /// The host client keeps its side open and only reads: it must see the end of
+        /// the stream when the guest closes, after everything the guest sent.
+        #[test]
+        fn the_host_sees_the_guest_close() {
+            let (mut link, mut client) = Link::new();
+            while !link.step().can_send() {}
+            let sock = link.step();
+            sock.send_slice(b"bye").unwrap();
+            sock.close();
+            let reader = std::thread::spawn(move || {
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).map(|_| got)
+            });
+            while !reader.is_finished() {
+                link.step();
+            }
+            assert_eq!(reader.join().unwrap().unwrap(), b"bye");
+            while !link.net.inbound.is_empty() {
+                link.step();
+            }
+        }
+
+        /// The client ends its request by closing one direction, and waits for the
+        /// answer on the other.
+        #[test]
+        fn an_answer_can_follow_a_half_close() {
+            let (mut link, mut client) = Link::new();
+            client.write_all(b"ping").unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            while link.step().state() != tcp::State::CloseWait {}
+            let sock = link.step();
+            assert_eq!(sock.recv(|d| (d.len(), d.to_vec())).unwrap(), b"ping");
+            sock.send_slice(b"pong").unwrap();
+            sock.close();
+            let started = std::time::Instant::now();
+            let reader = std::thread::spawn(move || {
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).map(|_| got)
+            });
+            while !reader.is_finished() {
+                link.step();
+            }
+            assert_eq!(reader.join().unwrap().unwrap(), b"pong");
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+
+        /// The mirror of a slow guest: what the host does not take yet has to wait.
+        #[test]
+        fn a_slow_host_receives_every_byte() {
+            let (mut link, mut client) = Link::new();
+            let sent: Vec<u8> = (0..512 * 1024u32).flat_map(u32::to_le_bytes).collect();
+            let total = sent.len();
+            let reader = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let mut got = vec![0; total];
+                client.read_exact(&mut got).map(|()| (client, got))
+            });
+            let mut rest = &sent[..];
+            while !reader.is_finished() {
+                let sock = link.step();
+                if sock.can_send() {
+                    rest = &rest[sock.send_slice(rest).unwrap()..];
+                }
+            }
+            let (_client, got) = reader.join().unwrap().unwrap();
+            assert!(got == sent, "bytes lost or out of order");
+            assert_eq!(link.step().state(), tcp::State::Established);
+        }
+
+        /// Dropping a client that has unread data resets its connection.
+        #[test]
+        fn the_guest_sees_the_host_reset() {
+            let (mut link, client) = Link::new();
+            while !link.step().can_send() {}
+            link.step().send_slice(b"unread").unwrap();
+            client.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+            while client.peek(&mut [0; 6]).is_err() {
+                link.step();
+            }
+            drop(client);
+            while link.step().state() == tcp::State::Established {}
+        }
+
+        /// The client is gone while the guest is still sending.
+        #[test]
+        fn a_guest_sending_to_a_closed_host_is_cut_off() {
+            let (mut link, client) = Link::new();
+            while !link.step().can_send() {}
+            drop(client);
+            while link.step().state() != tcp::State::Closed {
+                let sock = link.step();
+                if sock.can_send() {
+                    sock.send_slice(&[7; 4096]).unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn the_guest_is_told_when_the_host_cannot_connect() {
+            let (mut link, _client) = Link::new();
+            let (tx, dial) = std::sync::mpsc::channel();
+            let there = Ipv4Addr::new(93, 184, 216, 34);
+            link.net.open_flow(50000, there, 80, dial);
+            link.guest.routes_mut().add_default_ipv4_route(GATEWAY).unwrap();
+            let buffer = || tcp::SocketBuffer::new(vec![0u8; 4096]);
+            let mut sock = tcp::Socket::new(buffer(), buffer());
+            sock.connect(link.guest.context(), (IpAddress::from(there), 80), 50000).unwrap();
+            link.server = link.sockets.add(sock);
+
+            while link.step().state() != tcp::State::Established {}
+            tx.send(Err(std::io::ErrorKind::ConnectionRefused.into())).unwrap();
+            while link.step().state() != tcp::State::Closed {}
+            assert!(link.net.flows.is_empty());
         }
 
         #[test]
