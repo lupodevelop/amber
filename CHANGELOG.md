@@ -40,6 +40,8 @@
 - DNS in the guest no longer stops working after many unanswered queries.
 - Closed and refused connections are reported to the other side. A client of a forwarded
   port, or a program in the guest, could wait forever.
+- Forwarded ports accept connections from the host only. Use `-p 0.0.0.0:8080:80` to
+  let other machines connect, as before.
 - The install script checks the release's checksums.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 

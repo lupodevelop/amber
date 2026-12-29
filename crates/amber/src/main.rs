@@ -81,7 +81,7 @@ usage: amber <command> [args]
     run [-d] [opts] <image|template> [-- <argv>]
                                             boot a microVM and run a command
                                             (-d: detached, prints an id)
-                                            opts: -p host:guest, --vcpus N,
+                                            opts: -p [addr:]host:guest, --vcpus N,
                                                   --ram MiB, --no-net
     exec <template-dir> -- <command>        run a command in a warm fork
     template <image> <dir>                  build a ready-to-exec template
@@ -140,7 +140,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
     let Some(target) = target else {
         eprintln!(
-            "usage: amber run [-d] [-p host:guest] [--vcpus N] [--ram MiB] [--no-net] \
+            "usage: amber run [-d] [-p [addr:]host:guest] [--vcpus N] [--ram MiB] [--no-net] \
              <image|template> [-- <argv>...]"
         );
         return ExitCode::FAILURE;
@@ -387,7 +387,7 @@ fn cmd_ps() -> ExitCode {
             // Only widen the table when something is actually forwarded; the
             // common case has no ports and does not need a column of dashes.
             let any_ports = vms.iter().any(|v| !v.ports.is_empty());
-            let ports_head = if any_ports { " PORTS       " } else { "" };
+            let ports_head = if any_ports { " PORTS          " } else { "" };
             println!(
                 "{bold}{:<8} {:<7} {:<8} {:>5} {:>6} {:>6} {ports_head} IMAGE{rst}",
                 "ID", "PID", "STATE", "AGE", "CAP", "RSS"
@@ -413,7 +413,7 @@ fn cmd_ps() -> ExitCode {
                         Some((first, [])) => first.to_string(),
                         Some((first, rest)) => format!("{first}+{}", rest.len()),
                     };
-                    format!(" {text:<12}")
+                    format!(" {text:<15}")
                 };
                 println!(
                     "{:<8} {:<7} {} {:>5} {:>6} {:>6} {ports} {}",

@@ -25,7 +25,7 @@ Quote the whole command: `amber exec ./box -- 'sh -c "echo a b"'`.
 | Option | Effect |
 | --- | --- |
 | `-d` | Run in the background and print the machine's id; needs the daemon |
-| `-p host:guest` | Forward a host port to the guest; repeat for more |
+| `-p [addr:]host:guest` | Forward a host port to the guest, from the host only unless `addr` is given; repeat for more |
 | `--vcpus N` | Guest CPUs, from 1 to 8 (default 1) |
 | `--ram MiB` | Guest memory (default 512) |
 | `--no-net` | No network device |
@@ -75,7 +75,7 @@ is the daemon: set them on `amber up`, or use the options of `run`.
 | --- | --- |
 | `AMBER_NET` | `none` removes the network device |
 | `AMBER_NET_ALLOW_PRIVATE` | `1` lets guests reach private addresses |
-| `AMBER_PORTS` | Ports to forward, `host:guest,...` |
+| `AMBER_PORTS` | Ports to forward, `[addr:]host:guest,...` |
 | `AMBER_VCPUS` | Guest CPUs, from 1 to 8 |
 | `AMBER_MEM` | Guest memory, such as `2GiB` |
 | `AMBER_DISK` | Data disks, `path[:ro],...` |
