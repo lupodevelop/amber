@@ -24,6 +24,9 @@
 - A guest can no longer make the host queue unlimited network or vsock data.
 - `amber balloon` no longer discards memory the guest still uses on macOS, and it now
   gives memory back on Linux.
+- A VM on macOS gives memory back to the host by itself after the guest frees it, and
+  the guest sees its root disk as read-only. Both were lost because a zero written by
+  the guest to a device could arrive as another value.
 - The install script checks the release's checksums.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 
