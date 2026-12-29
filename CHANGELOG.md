@@ -50,6 +50,8 @@
   let other machines connect, as before.
 - `amber exec` passes several arguments on as they are, so `-- sh -c "echo a b"` works.
   Put pipes and other shell syntax in a single argument.
+- Piping a command into one that stops reading, such as `amber fork ./box | head -1`, no
+  longer prints a panic.
 - The install script checks the release's checksums.
 - The Claude plugin downloads amber on macOS again. With the system's bash it stopped
   before the download.

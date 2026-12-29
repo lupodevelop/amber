@@ -15,6 +15,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
 
+/// Replaces the standard `println!`, which panics when the reader has left, as in
+/// `amber fork <template> | head -1`. SIGPIPE stays ignored because a VM can run in this
+/// process, and a closed socket must not kill it.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
