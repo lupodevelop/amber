@@ -44,6 +44,9 @@ mod smoltcp_backend {
     /// hostile guest can't exhaust host RAM/fds.
     const MAX_FLOWS: usize = 256;
     const MAX_PENDING_DNS: usize = 256;
+    /// How long a DNS query waits for its reply, as long as the usual guest resolver
+    /// does before it asks again.
+    const DNS_TIMEOUT: Duration = Duration::from_secs(5);
     /// Frames held in each direction. A guest that sends without posting receive
     /// buffers fills the outgoing side first, then its own frames are dropped.
     const MAX_FRAMES: usize = 1024;
@@ -132,6 +135,7 @@ mod smoltcp_backend {
     struct DnsQuery {
         host: UdpSocket,
         guest: IpEndpoint,
+        sent: std::time::Instant,
     }
 
     pub struct SmoltcpBackend {
@@ -364,7 +368,7 @@ mod smoltcp_backend {
                 if let Ok(h) = UdpSocket::bind("0.0.0.0:0") {
                     let _ = h.set_nonblocking(true);
                     if h.connect(self.resolver).is_ok() && h.send(&payload).is_ok() {
-                        self.pending_dns.push(DnsQuery { host: h, guest });
+                        self.pending_dns.push(DnsQuery { host: h, guest, sent: std::time::Instant::now() });
                     }
                 }
             }
@@ -377,7 +381,9 @@ mod smoltcp_backend {
                         let _ = sock.send_slice(&buf[..n], q.guest);
                         false
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        q.sent.elapsed() < DNS_TIMEOUT
+                    }
                     Err(_) => false,
                 }
             });
@@ -710,6 +716,23 @@ mod smoltcp_backend {
             writer.join().unwrap().unwrap();
             assert_eq!(received.len(), sent.len());
             assert!(received == sent, "bytes arrived out of order");
+        }
+
+        #[test]
+        fn unanswered_dns_queries_expire() {
+            let mut net = SmoltcpBackend::new();
+            let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let query = |sent| {
+                let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+                host.connect(silent.local_addr().unwrap()).unwrap();
+                host.set_nonblocking(true).unwrap();
+                DnsQuery { host, guest: IpEndpoint::new(IpAddress::Ipv4(GUEST), 5353), sent }
+            };
+            let now = std::time::Instant::now();
+            net.pending_dns = vec![query(now - DNS_TIMEOUT), query(now)];
+            net.pump_dns();
+            assert_eq!(net.pending_dns.len(), 1, "only the recent query is still waiting");
+            assert_eq!(net.pending_dns[0].sent, now);
         }
 
         #[test]

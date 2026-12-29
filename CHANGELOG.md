@@ -37,6 +37,7 @@
   512 MiB, and stop an idle pooled copy when they need its share.
 - `amber fork` keeps running; it stopped after about five seconds. Rebuild templates
   to get this.
+- DNS in the guest no longer stops working after many unanswered queries.
 - The install script checks the release's checksums.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 
