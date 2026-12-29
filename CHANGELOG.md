@@ -10,6 +10,8 @@
   `amber fork`; it always showed none.
 - `exec` no longer loses the end of a large output when whoever reads it is slow. It failed with
   "failed to fill whole buffer".
+- An idle machine made by `fork` or `exec` uses less than half the CPU on macOS: as much as
+  one without a vsock device.
 
 ## 0.3.0
 

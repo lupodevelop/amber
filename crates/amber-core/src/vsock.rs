@@ -12,8 +12,11 @@ use crate::memory::GuestRam;
 use crate::virtio::{Buf, VirtioDevice};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use crate::wake::Waker;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 const HDR_LEN: usize = 44;
 const TYPE_STREAM: u16 = 1;
@@ -63,6 +66,10 @@ pub trait VsockBackend: Send {
     fn dial(&mut self, port: u32) -> Option<UnixStream>;
     /// A host peer that wants the guest port it asked for, non-blocking.
     fn accept(&mut self) -> Option<(u32, UnixStream)>;
+    /// A descriptor that is readable when `accept` has something to return.
+    fn accept_fd(&self) -> Option<RawFd> {
+        None
+    }
 }
 
 /// Firecracker-hybrid backend: one base UDS path. `dial` connects `<base>_<port>`;
@@ -70,6 +77,7 @@ pub trait VsockBackend: Send {
 pub struct UdsBackend {
     base: std::path::PathBuf,
     incoming: Receiver<(u32, UnixStream)>,
+    arrived: Arc<Waker>,
 }
 
 impl UdsBackend {
@@ -80,6 +88,8 @@ impl UdsBackend {
         let _ = std::fs::remove_file(&base);
         let listener = UnixListener::bind(&base).ok()?;
         let (tx, rx) = std::sync::mpsc::channel();
+        let arrived = Arc::new(Waker::new().ok()?);
+        let waker = arrived.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 // Read the "CONNECT <port>\n" line the peer sends first.
@@ -101,11 +111,12 @@ impl UdsBackend {
                     if tx.send((p, s)).is_err() {
                         break;
                     }
+                    waker.wake();
                 }
             }
         });
         log::info!("vsock: host socket at {}", base.display());
-        Some(Self { base, incoming: rx })
+        Some(Self { base, incoming: rx, arrived })
     }
 }
 
@@ -122,7 +133,11 @@ impl VsockBackend for UdsBackend {
         UnixStream::connect(p).ok()
     }
     fn accept(&mut self) -> Option<(u32, UnixStream)> {
+        self.arrived.clear();
         self.incoming.try_recv().ok()
+    }
+    fn accept_fd(&self) -> Option<RawFd> {
+        Some(self.arrived.fd())
     }
 }
 
@@ -521,10 +536,14 @@ impl VirtioDevice for VsockDevice {
         });
     }
     fn wants_poll(&self) -> bool {
-        // Always: the run loop must keep pumping so an inbound host connection
-        // (accepted on the listener thread) reaches the guest within a poll tick,
-        // not only after the guest happens to exit for something else.
-        true
+        // Only to flush data a host peer is slow to take; `wait_fds` covers the rest.
+        self.conns.iter().any(|c| !c.to_host.is_empty())
+    }
+    fn wait_fds(&self, fds: &mut Vec<RawFd>) {
+        fds.extend(self.backend.accept_fd());
+        // Leave out the ones `pump` would not read now: they would end the wait at once.
+        let readable = self.conns.iter().filter(|c| c.up && !c.host_eof && c.guest_window() > 0);
+        fds.extend(readable.map(|c| c.stream.as_raw_fd()));
     }
 
     /// Guest→host: queue 1 carries a virtio-vsock packet across its readable
@@ -727,6 +746,57 @@ mod tests {
         dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, b"bye"));
         drop(host);
         dev.finish();
+    }
+
+    fn ready(dev: &VsockDevice) -> bool {
+        let mut fds = Vec::new();
+        dev.wait_fds(&mut fds);
+        crate::wake::wait_readable(&fds, std::time::Duration::ZERO)
+    }
+
+    #[test]
+    fn the_wait_ends_only_for_data_the_guest_can_take() {
+        let (mut dev, mut host) = connected();
+        assert!(!ready(&dev) && !dev.wants_poll());
+        host.write_all(b"news").unwrap();
+        assert!(ready(&dev));
+        dev.pump(MAX_RW);
+        assert!(!ready(&dev), "it was read");
+
+        host.write_all(b"more").unwrap();
+        dev.conns[0].peer_buf_alloc = 4; // the guest has no room left
+        assert!(!ready(&dev));
+        dev.conns[0].peer_buf_alloc = BUF_ALLOC;
+        drop(host);
+        dev.pump(MAX_RW);
+        assert!(dev.conns[0].host_eof);
+        assert!(!ready(&dev), "a closed peer must not end every wait");
+    }
+
+    #[test]
+    fn data_the_host_is_slow_to_take_is_polled_for() {
+        let (mut dev, _host) = connected();
+        dev.conns[0].stream.set_nonblocking(true).unwrap();
+        let chunk = vec![0u8; 64 * 1024];
+        for _ in 0..32 {
+            dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, &chunk));
+            dev.pump(MAX_RW);
+        }
+        assert!(dev.wants_poll());
+    }
+
+    #[test]
+    fn a_host_peer_that_connects_ends_the_wait() {
+        let base = std::env::temp_dir().join(format!("amber-wait-{}", std::process::id()));
+        let mut dev = VsockDevice::new(3, Box::new(UdsBackend::new(&base).unwrap()));
+        assert!(!ready(&dev));
+        UnixStream::connect(&base).unwrap().write_all(b"CONNECT 80\n").unwrap();
+        let mut fds = Vec::new();
+        dev.wait_fds(&mut fds);
+        assert!(crate::wake::wait_readable(&fds, std::time::Duration::from_secs(5)));
+        dev.pump(MAX_RW);
+        assert_eq!(hdr(&dev.rx[0]).2, OP_REQUEST);
+        assert!(!ready(&dev));
     }
 
     /// Without its flag a shutdown means nothing, and the guest keeps waiting.

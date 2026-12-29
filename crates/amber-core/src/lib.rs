@@ -18,6 +18,7 @@ pub mod net;
 pub mod snapshot;
 pub mod virtio;
 pub mod vsock;
+mod wake;
 mod vm;
 
 pub use hypervisor::{Hypervisor, Vcpu};

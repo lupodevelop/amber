@@ -5,6 +5,7 @@
 use crate::bus::Pl011;
 use crate::hypervisor::{Hypervisor, MmioAccess, Vcpu, VmExit};
 use crate::virtio::{BalloonDevice, BalloonHandle, BlkDevice, RngDevice, VirtioDevice, VirtioMmio};
+use crate::wake::{wait_readable, Waker};
 use crate::{dtb, layout, loader, GuestMemory, Result};
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -419,6 +420,8 @@ impl Vm {
             vcpu.set_boot_regs(entry, dtb_addr)?;
         }
 
+        let waker = Waker::new().map_err(|e| crate::Error::Backend(format!("waker: {e}")))?;
+
         // Lockdown: everything the VM needs is open (RAM, disk fd, control fd,
         // console, bound listeners); drop the ability to acquire more before any
         // guest instruction runs. The snapshot dir stays writable for capture;
@@ -489,10 +492,8 @@ impl Vm {
         let started = std::time::Instant::now();
 
         let balloon = &balloon;
-        // The vcpu loop runs on this thread; reader threads unpark it to cut idle
-        // latency when it is parked waiting for the timer (software-GIC mode).
-        let vcpu_thread = std::thread::current();
-        let vcpu_thread = &vcpu_thread;
+        // Other threads end the primary vcpu's idle wait with this (software-GIC mode).
+        let waker = &waker;
         // Live pause gate: the control reader sets this on PAUSE; the vcpu loop
         // blocks on it until RESUME. Separate from the warm-pool startup gate above.
         let pause = (Mutex::new(false), std::sync::Condvar::new());
@@ -507,7 +508,7 @@ impl Vm {
         let restore = &restore;
         std::thread::scope(|s| {
             // Console reader: host stdin -> UART RX -> GIC line -> wake the vcpu.
-            s.spawn(move || console_reader(hv, pl011, pl011_intid, running, vcpu_thread));
+            s.spawn(move || console_reader(hv, pl011, pl011_intid, running, waker));
 
             // Control reader: dispatches amberd control frames — balloon targets
             // (active reclaim) and live pause/resume. Runs whenever amberd passed a fd.
@@ -522,7 +523,7 @@ impl Vm {
             for id in 1..vcpus {
                 let init = restore.as_ref().and_then(|l| l.cpus.get(id - 1));
                 s.spawn(move || {
-                    secondary_loop::<H>(hv, id as u8, init, cpu_tmpl, pl011, pl011_intid, virtio, running, pause, snap_coord)
+                    secondary_loop::<H>(hv, id as u8, init, cpu_tmpl, pl011, pl011_intid, virtio, running, pause, snap_coord, waker)
                 });
             }
 
@@ -550,7 +551,9 @@ impl Vm {
                 });
             }
 
-            // Primary vcpu loop on this thread.
+            // Primary vcpu loop on this thread. `stuck`: a descriptor became readable, and
+            // the devices have delivered nothing since.
+            let mut stuck = false;
             let mut step = || -> Result<bool> {
                 // Live pause: block the vcpu here while paused (the control reader
                 // flips the flag and notifies). Guest RAM and registers stay put.
@@ -562,10 +565,12 @@ impl Vm {
                     }
                 }
 
+                waker.clear();
                 // Deliver any frames that arrived from the network backend into the
                 // guest's receive queue and raise the device interrupt.
                 for d in virtio.lock().unwrap().iter_mut() {
                     if d.mmio.pump_rx() {
+                        stuck = false;
                         hv.set_irq(d.intid, d.mmio.irq_level())?;
                     }
                 }
@@ -628,24 +633,30 @@ impl Vm {
                     // On a fresh boot the in-kernel vGIC handles WFI internally and
                     // this never fires; with the software GIC (and after a restore)
                     // it does. Park until the virtual timer is due, capped so a
-                    // missed wake still recovers — and a reader thread unparks us
-                    // the instant console/control input raises a line, so the cap is
+                    // missed wake still recovers — and console input, another vcpu or
+                    // a device's host descriptor ends the wait at once, so the cap is
                     // only a backstop, not the input latency.
                     VmExit::Idle => {
                         // Cap the park hard when a device (the network backend) is
                         // awaiting async host-side replies, so they reach the guest
                         // in ~ms; otherwise park until the timer is due (50 ms cap).
-                        let cap = if virtio.lock().unwrap().iter().any(|d| d.mmio.wants_poll()) {
-                            1_000_000
-                        } else {
-                            50_000_000
-                        };
+                        let mut fds = vec![waker.fd()];
+                        let mut polling = stuck;
+                        for d in virtio.lock().unwrap().iter() {
+                            polling |= d.mmio.wants_poll();
+                            d.mmio.wait_fds(&mut fds);
+                        }
+                        let cap = if polling { 1_000_000 } else { 50_000_000 };
                         let ns = match vcpu.pending_timer_ns() {
                             Ok(Some(n)) => n.min(cap),
                             _ => cap,
                         };
-                        if ns > 0 {
-                            std::thread::park_timeout(std::time::Duration::from_nanos(ns));
+                        let wait = std::time::Duration::from_nanos(ns);
+                        if stuck || ns < 1_000_000 {
+                            std::thread::sleep(wait);
+                            stuck = stuck && wait_readable(&fds, std::time::Duration::ZERO);
+                        } else {
+                            stuck = wait_readable(&fds, wait);
                         }
                         Ok(true)
                     }
@@ -774,6 +785,7 @@ fn secondary_loop<H: Hypervisor>(
     running: &AtomicBool,
     pause: &(Mutex<bool>, std::sync::Condvar),
     snap: &SnapCoord,
+    waker: &Waker,
 ) {
     // Stopping from a secondary must also pull the primary out of guest
     // execution (it may be blocked inside its own `run`), hence request_stop.
@@ -843,6 +855,8 @@ fn secondary_loop<H: Hypervisor>(
                     log::error!("vcpu{id}: mmio: {e}");
                     stop();
                 }
+                // A device's answer is delivered by the primary, which may be idle.
+                waker.wake();
             }
             // WFI (or a not-yet-started park timeout): wait out the timer, with a
             // tight cap — an IPI posted to this parked CPU is only noticed on
@@ -883,7 +897,7 @@ fn console_reader<H: Hypervisor>(
     pl011: &Mutex<Pl011>,
     intid: u32,
     running: &AtomicBool,
-    vcpu: &std::thread::Thread,
+    waker: &Waker,
 ) {
     let mut buf = [0u8; 64];
     while running.load(Ordering::Relaxed) {
@@ -913,9 +927,9 @@ fn console_reader<H: Hypervisor>(
         };
         // Wake the vcpu if it is parked in the idle handler (software-GIC mode,
         // where the line is only sampled between guest entries). With the in-kernel
-        // vGIC `set_irq` already wakes it, so the unpark is just a harmless nudge.
+        // vGIC `set_irq` already wakes it, so this is just a harmless nudge.
         if level {
-            vcpu.unpark();
+            waker.wake();
         }
     }
 }
