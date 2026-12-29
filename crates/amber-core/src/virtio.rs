@@ -12,6 +12,7 @@ use crate::memory::GuestRam;
 use crate::{Error, Result};
 use std::fs::{File, TryLockError};
 use std::io::Read;
+use std::os::fd::RawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -125,6 +126,9 @@ pub trait VirtioDevice: Send {
     }
     /// The guest has stopped: hand over what it sent and the host has not taken yet.
     fn finish(&mut self) {}
+    /// Host descriptors that are readable when there is something to deliver to the
+    /// guest. An idle run loop waits on them, so the device need not be polled.
+    fn wait_fds(&self, _fds: &mut Vec<RawFd>) {}
     /// A rate-limit deficit incurred by the last `handle`, for the run loop to
     /// sleep off after it drops the shared virtio lock. Draining (`take`) semantics.
     fn take_throttle(&mut self) -> Option<std::time::Duration> {
@@ -307,6 +311,11 @@ impl VirtioMmio {
     /// See [`VirtioDevice::finish`].
     pub fn finish(&mut self) {
         self.dev.finish()
+    }
+
+    /// See [`VirtioDevice::wait_fds`].
+    pub fn wait_fds(&self, fds: &mut Vec<RawFd>) {
+        self.dev.wait_fds(fds)
     }
 
     /// The virtio device-type id of the wrapped device (e.g. 1 = net).
