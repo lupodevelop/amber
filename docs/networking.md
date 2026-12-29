@@ -22,8 +22,10 @@ Copies of a template have a network only if the template was built with one.
 amber run -p 8080:80 nginx:alpine
 ```
 
-`localhost:8080` on the host now reaches port 80 in the guest. The port listens
-on every address of the host, so other machines on your network can reach it too.
+`localhost:8080` on the host now reaches port 80 in the guest. Only the host can
+connect. To let other machines in, name the address to listen on, `0.0.0.0` for all
+of them: `-p 0.0.0.0:8080:80`.
+
 Ports cannot be forwarded to a copy made by `exec` or `fork`.
 
 ## What a guest can reach

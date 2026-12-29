@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 pub const TAG_REQUEST: u8 = 1;
@@ -166,12 +167,22 @@ impl RunOpts {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortMap {
+    /// The host address it listens on: this machine only, unless asked otherwise.
+    #[serde(default = "this_machine")]
+    pub addr: Ipv4Addr,
     pub host: u16,
     pub guest: u16,
 }
 
+fn this_machine() -> Ipv4Addr {
+    Ipv4Addr::LOCALHOST
+}
+
 impl std::fmt::Display for PortMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.addr != this_machine() {
+            write!(f, "{}:", self.addr)?;
+        }
         write!(f, "{}:{}", self.host, self.guest)
     }
 }
@@ -179,16 +190,18 @@ impl std::fmt::Display for PortMap {
 impl std::str::FromStr for PortMap {
     type Err = String;
 
-    /// `host:guest`, or a bare port meaning the same on both sides.
+    /// `[address:]host:guest`, or a bare port meaning the same on both sides.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let port = |p: &str| p.trim().parse::<u16>().map_err(|_| format!("bad port {p:?}"));
-        match s.split_once(':') {
-            Some((h, g)) => Ok(PortMap { host: port(h)?, guest: port(g)? }),
-            None => {
-                let p = port(s)?;
-                Ok(PortMap { host: p, guest: p })
+        let (addr, ports) = match s.trim().split(':').count() {
+            3 => {
+                let (addr, ports) = s.trim().split_once(':').unwrap();
+                (addr.parse().map_err(|_| format!("bad address {addr:?}"))?, ports)
             }
-        }
+            _ => (this_machine(), s),
+        };
+        let (host, guest) = ports.split_once(':').unwrap_or((ports, ports));
+        Ok(PortMap { addr, host: port(host)?, guest: port(guest)? })
     }
 }
 
@@ -335,11 +348,26 @@ mod tests {
     #[test]
     fn port_maps_round_trip_through_their_text_form() {
         use std::str::FromStr;
-        assert_eq!(PortMap::from_str("8080:80").unwrap(), PortMap { host: 8080, guest: 80 });
-        assert_eq!(PortMap::from_str("22").unwrap(), PortMap { host: 22, guest: 22 });
-        assert_eq!(PortMap { host: 8080, guest: 80 }.to_string(), "8080:80");
-        assert!(PortMap::from_str("8080:").is_err());
-        assert!(PortMap::from_str("99999:80").is_err()); // past u16
+        let local = Ipv4Addr::LOCALHOST;
+        let every = Ipv4Addr::UNSPECIFIED;
+        for (text, map, back) in [
+            ("8080:80", PortMap { addr: local, host: 8080, guest: 80 }, "8080:80"),
+            ("22", PortMap { addr: local, host: 22, guest: 22 }, "22:22"),
+            ("0.0.0.0:8080:80", PortMap { addr: every, host: 8080, guest: 80 }, "0.0.0.0:8080:80"),
+        ] {
+            assert_eq!(PortMap::from_str(text).unwrap(), map);
+            assert_eq!(map.to_string(), back);
+        }
+        for bad in ["8080:", "99999:80", "lan:8080:80", ":8080:80", "0.0.0.0:80", "1.2.3.4:1:2:3"] {
+            assert!(PortMap::from_str(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_port_map_without_an_address_is_local() {
+        // As written by a client that predates the address.
+        let map: PortMap = serde_json::from_str(r#"{"host":8080,"guest":80}"#).unwrap();
+        assert_eq!(map.addr, Ipv4Addr::LOCALHOST);
     }
 
     #[test]
@@ -361,14 +389,14 @@ mod tests {
         let opts = RunOpts {
             vcpus: Some(2),
             ram_mib: Some(256),
-            ports: vec![PortMap { host: 8080, guest: 80 }, PortMap { host: 22, guest: 22 }],
+            ports: vec!["8080:80".parse().unwrap(), "0.0.0.0:22:22".parse().unwrap()],
             no_net: true,
         };
         let env: std::collections::HashMap<_, _> = opts.env().into_iter().collect();
         assert_eq!(env["AMBER_VCPUS"], "2");
         assert_eq!(env["AMBER_MEM"], (256u64 << 20).to_string());
         assert_eq!(env["AMBER_NET"], "none");
-        assert_eq!(env["AMBER_PORTS"], "8080:80,22:22");
+        assert_eq!(env["AMBER_PORTS"], "8080:80,0.0.0.0:22:22");
     }
 
     #[test]

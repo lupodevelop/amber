@@ -925,7 +925,7 @@ mod render_tests {
         let (image, argv, opts) = form.build().unwrap();
         assert_eq!(image, "alpine:3");
         assert_eq!(argv.len(), 3);
-        assert_eq!(opts.ports, vec![PortMap { host: 8080, guest: 80 }, PortMap { host: 2222, guest: 2222 }]);
+        assert_eq!(opts.ports, ["8080:80", "2222"].map(|p| p.parse::<PortMap>().unwrap()));
         assert!(!opts.no_net);
 
         form.net = false;
@@ -1035,7 +1035,7 @@ mod tests_support {
             ram_bytes: 512 * 1024 * 1024,
             rss_bytes: rss,
             paused,
-            ports: vec![PortMap { host: 8080, guest: 80 }],
+            ports: vec!["8080:80".parse().unwrap()],
         }
     }
 

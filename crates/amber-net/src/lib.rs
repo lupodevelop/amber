@@ -160,6 +160,17 @@ mod smoltcp_backend {
         resolver: SocketAddr,
     }
 
+    /// Parse `[address:]host:guest` into where to listen and the guest port. Without
+    /// an address only this machine can connect.
+    fn parse_forward(s: &str) -> Option<(SocketAddr, u16)> {
+        let (host, guest) = s.trim().rsplit_once(':')?;
+        let addr = match host.split_once(':') {
+            Some(_) => host.parse().ok()?,
+            None => SocketAddr::from((Ipv4Addr::LOCALHOST, host.parse().ok()?)),
+        };
+        Some((addr, guest.parse().ok()?))
+    }
+
     /// The host's first usable nameserver (`/etc/resolv.conf`), else `1.1.1.1`.
     /// Loopback entries are skipped: the gateway's forwarding socket lives on the
     /// host, so 127.0.0.1 would hit the host's own (often absent) :53 listener.
@@ -311,14 +322,16 @@ mod smoltcp_backend {
             let _ = dns_sock.bind(IpListenEndpoint { addr: Some(IpAddress::Ipv4(GATEWAY)), port: 53 });
             let dns = sockets.add(dns_sock);
 
-            // Inbound port-forwards from AMBER_PORTS="hostport:guestport,...": one
+            // Inbound port-forwards from AMBER_PORTS="[addr:]host:guest,...": one
             // host listener per mapping, accepted connections queued for the netstack.
             let accepted: Arc<Mutex<VecDeque<(TcpStream, u16)>>> = Arc::new(Mutex::new(VecDeque::new()));
             let mut has_listeners = false;
             for m in std::env::var("AMBER_PORTS").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
-                let Some((h, g)) = m.split_once(':') else { continue };
-                let (Ok(hp), Ok(gp)) = (h.parse::<u16>(), g.parse::<u16>()) else { continue };
-                match TcpListener::bind(("0.0.0.0", hp)) {
+                let Some((addr, gp)) = parse_forward(m) else {
+                    log::warn!("net: ignoring the port forward {m:?}");
+                    continue;
+                };
+                match TcpListener::bind(addr) {
                     Ok(listener) => {
                         has_listeners = true;
                         let q = accepted.clone();
@@ -327,9 +340,9 @@ mod smoltcp_backend {
                                 q.lock().unwrap().push_back((stream, gp));
                             }
                         });
-                        log::info!("net: forwarding host :{hp} -> guest :{gp}");
+                        log::info!("net: forwarding {addr} -> guest :{gp}");
                     }
-                    Err(e) => log::warn!("net: cannot listen on :{hp}: {e}"),
+                    Err(e) => log::warn!("net: cannot listen on {addr}: {e}"),
                 }
             }
 
@@ -880,6 +893,16 @@ mod smoltcp_backend {
             tx.send(Err(std::io::ErrorKind::ConnectionRefused.into())).unwrap();
             while link.step().state() != tcp::State::Closed {}
             assert!(link.net.flows.is_empty());
+        }
+
+        #[test]
+        fn a_forward_listens_on_this_machine_unless_told_otherwise() {
+            let parsed = |s| parse_forward(s).map(|(a, g)| (a.to_string(), g));
+            assert_eq!(parsed("8080:80"), Some(("127.0.0.1:8080".into(), 80)));
+            assert_eq!(parsed("0.0.0.0:8080:80"), Some(("0.0.0.0:8080".into(), 80)));
+            for bad in ["80", "x:80", "8080:", "lan:8080:80", ":8080:80"] {
+                assert_eq!(parsed(bad), None, "{bad}");
+            }
         }
 
         #[test]

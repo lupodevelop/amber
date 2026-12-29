@@ -358,7 +358,11 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
                 kv("reach", "no forward · start with ports".fg(theme::BORDER))
             } else {
                 let first = vm.ports[0];
-                kv("reach", format!("localhost:{} → :{}", first.host, first.guest).fg(theme::AMBER))
+                let on = match first.addr {
+                    a if a.is_loopback() || a.is_unspecified() => "localhost".to_string(),
+                    a => a.to_string(),
+                };
+                kv("reach", format!("{on}:{} → :{}", first.host, first.guest).fg(theme::AMBER))
             },
         ])
         .block(panel("detail")),

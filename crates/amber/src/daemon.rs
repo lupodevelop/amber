@@ -12,7 +12,7 @@ use amber_proto::{
 };
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::Shutdown;
+use std::net::{Ipv4Addr, Shutdown};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -1114,7 +1114,11 @@ fn logs_dir() -> std::path::PathBuf {
 /// can still take the port before the VM does.
 pub fn busy_port(opts: &RunOpts) -> Option<String> {
     opts.ports.iter().find_map(|p| {
-        let e = std::net::TcpListener::bind(("0.0.0.0", p.host)).err()?;
+        // macOS lets a listener on one address share the port with one on every
+        // address, so a holder of either kind shows up only when its own is tried.
+        let e = [p.addr, Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST]
+            .iter()
+            .find_map(|addr| std::net::TcpListener::bind((*addr, p.host)).err())?;
         Some(format!("host port {} is not available: {e}", p.host))
     })
 }
@@ -1655,10 +1659,15 @@ mod tests {
     #[test]
     fn a_taken_host_port_is_reported() {
         assert_eq!(busy_port(&RunOpts::default()), None);
-        let held = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
-        let host = held.local_addr().unwrap().port();
-        let opts = RunOpts { ports: vec![proto::PortMap { host, guest: 80 }], ..Default::default() };
-        assert!(busy_port(&opts).unwrap().contains(&host.to_string()));
+        for holder in ["0.0.0.0", "127.0.0.1"] {
+            let held = std::net::TcpListener::bind((holder, 0)).unwrap();
+            let host = held.local_addr().unwrap().port();
+            for wanted in [format!("{host}:80"), format!("0.0.0.0:{host}:80")] {
+                let opts = RunOpts { ports: vec![wanted.parse().unwrap()], ..Default::default() };
+                let refusal = busy_port(&opts).expect("the port is taken");
+                assert!(refusal.contains(&host.to_string()));
+            }
+        }
     }
 
     #[test]
