@@ -172,7 +172,8 @@ pub fn decode_data_abort(esr: u64, ipa: u64, get_x: impl Fn(u8) -> u64) -> Optio
     let srt = ((iss >> 16) & 0x1f) as u8;
     let wnr = (iss >> 6) & 1;
 
-    let write = if wnr == 1 { Some(get_x(srt)) } else { None };
+    // Register 31 is the zero register here, not a register to read.
+    let write = (wnr == 1).then(|| if srt == 31 { 0 } else { get_x(srt) });
     Some((MmioAccess { ipa, size, write }, srt))
 }
 
@@ -194,8 +195,29 @@ mod proofs {
             assert!(reg < 32);
             assert!(matches!(access.size, 1 | 2 | 4 | 8));
             assert_eq!(access.ipa, ipa);
-            assert_eq!(access.write, asked.get().map(|_| value));
-            assert!(asked.get().is_none_or(|r| r == reg));
+            match access.write {
+                Some(stored) if reg == 31 => assert!(stored == 0 && asked.get().is_none()),
+                Some(stored) => assert!(stored == value && asked.get() == Some(reg)),
+                None => assert!(asked.get().is_none()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Syndrome of a 32-bit store from register `srt`.
+    fn store_from(srt: u64) -> u64 {
+        (0x24 << 26) | (1 << 24) | (0b10 << 22) | (srt << 16) | (1 << 6)
+    }
+
+    #[test]
+    fn a_store_carries_its_registers_value() {
+        for (srt, value) in [(0, 100), (30, 130), (31, 0)] {
+            let (access, _) = decode_data_abort(store_from(srt), 0, |r| 100 + r as u64).unwrap();
+            assert_eq!(access.write, Some(value), "register {srt}");
         }
     }
 }
