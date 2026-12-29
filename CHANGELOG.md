@@ -43,6 +43,8 @@
 - Forwarded ports accept connections from the host only. Use `-p 0.0.0.0:8080:80` to
   let other machines connect, as before.
 - The install script checks the release's checksums.
+- The Claude plugin downloads amber on macOS again. With the system's bash it stopped
+  before the download.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 
 ## 0.2.0

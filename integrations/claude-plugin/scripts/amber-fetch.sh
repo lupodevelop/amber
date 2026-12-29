@@ -22,7 +22,7 @@ if [ "$rel" = latest ]; then
 else
   url="https://github.com/$repo/releases/download/$rel/$asset"
 fi
-echo "amber: downloading prebuilt bundle ($asset) from $repo…" >&2
+echo "amber: downloading prebuilt bundle ($asset) from $repo..." >&2
 tmp="$(mktemp -d)"
 curl -fSL --retry 3 "$url" -o "$tmp/$asset" >&2
 tar -C "$tmp" -xzf "$tmp/$asset"
