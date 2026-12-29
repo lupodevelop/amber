@@ -673,6 +673,9 @@ impl Vm {
             hv.request_stop();
             result
         })?;
+        for d in virtio.lock().unwrap().iter_mut() {
+            d.mmio.finish();
+        }
         let code = pl011.lock().unwrap().exit_code();
         Ok(code)
     }

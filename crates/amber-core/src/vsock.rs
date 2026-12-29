@@ -508,6 +508,18 @@ impl VirtioDevice for VsockDevice {
     fn event_queue(&self) -> Option<usize> {
         Some(Self::EVENT)
     }
+    /// Waits for as long as a peer stays connected without reading, as the guest would
+    /// have if it were still running. Each has its own thread, so none waits for another.
+    fn finish(&mut self) {
+        std::thread::scope(|s| {
+            for mut c in self.conns.drain(..) {
+                s.spawn(move || {
+                    let _ = c.stream.set_nonblocking(false);
+                    let _ = c.stream.write_all(c.to_host.make_contiguous());
+                });
+            }
+        });
+    }
     fn wants_poll(&self) -> bool {
         // Always: the run loop must keep pumping so an inbound host connection
         // (accepted on the listener thread) reaches the guest within a poll tick,
@@ -690,6 +702,31 @@ mod tests {
         dev.on_guest_packet(&guest_pkt(40000, 1024, OP_REQUEST, 0, b""));
         dev.rx.clear();
         (dev, b)
+    }
+
+    #[test]
+    fn data_sent_before_the_guest_stopped_reaches_a_slow_host() {
+        let (mut dev, mut host) = connected();
+        dev.conns[0].stream.set_nonblocking(true).unwrap();
+        let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        for chunk in data.chunks(MAX_RW) {
+            dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, chunk));
+        }
+        dev.on_guest_packet(&guest_shutdown(40000, 1024, SHUTDOWN_BOTH));
+        dev.pump(MAX_RW);
+        let end = std::thread::spawn(move || dev.finish());
+        let mut got = Vec::new();
+        host.read_to_end(&mut got).unwrap();
+        end.join().unwrap();
+        assert!(got == data, "{} of {} bytes", got.len(), data.len());
+    }
+
+    #[test]
+    fn a_peer_that_left_does_not_hold_up_the_end() {
+        let (mut dev, host) = connected();
+        dev.on_guest_packet(&guest_pkt(40000, 1024, OP_RW, 0, b"bye"));
+        drop(host);
+        dev.finish();
     }
 
     /// Without its flag a shutdown means nothing, and the guest keeps waiting.

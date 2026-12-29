@@ -3,6 +3,13 @@
 ## Unreleased
 
 - The Claude plugin checks the release's checksums.
+- `disk_bps` slows down only the machine's disk access. It froze all its devices while it
+  waited. Both `disk_bps` and `net_bps` now hold when many requests arrive together.
+- The run form of `amber-tui` understands quotes in the command, as in `sh -c "echo a b"`.
+- The templates tab of `amber-tui` lists the built templates and the copies ready for
+  `amber fork`; it always showed none.
+- `exec` no longer loses the end of a large output when whoever reads it is slow. It failed with
+  "failed to fill whole buffer".
 
 ## 0.3.0
 
