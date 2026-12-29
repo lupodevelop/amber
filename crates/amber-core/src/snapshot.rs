@@ -42,6 +42,9 @@ pub struct Meta {
     pub mem_size: u64,
     /// Host path of the virtio-blk backing image to re-open on restore.
     pub disk: Option<String>,
+    /// Host paths of the read-only data disks, attached after `disk` in this order.
+    #[serde(default)]
+    pub data_disks: Vec<std::path::PathBuf>,
     /// The interrupt-controller kind the `gic.bin` blob belongs to ("v2"/"v3").
     /// The two formats are incompatible, so a restore must use the same backend
     /// GIC. `None` on snapshots taken before this was recorded.
@@ -114,6 +117,7 @@ pub fn write(
     cpus: &[CpuSnapshot],
     gic: &[u8],
     disk: Option<&Path>,
+    data_disks: &[std::path::PathBuf],
     gic_kind: Option<crate::GicKind>,
     dev: &DevState,
     net: bool,
@@ -133,6 +137,7 @@ pub fn write(
         mem_base: mem.base(),
         mem_size: mem.len() as u64,
         disk: disk.map(|p| p.to_string_lossy().into_owned()),
+        data_disks: data_disks.to_vec(),
         gic_kind: gic_kind.map(|k| k.as_str().to_string()),
         net,
         vsock,
@@ -197,6 +202,7 @@ mod tests {
         assert_eq!(m.gic_kind, None);
         assert!(!m.net);
         assert_eq!(m.disk, None);
+        assert!(m.data_disks.is_empty());
         assert_eq!(m.vcpus, 1, "pre-SMP snapshots default to one vcpu");
     }
 
@@ -206,6 +212,7 @@ mod tests {
             mem_base: 0x4000_0000,
             mem_size: 256 << 20,
             disk: Some("/tmp/base.img".into()),
+            data_disks: vec!["/tmp/data.img".into()],
             gic_kind: Some("v2".into()),
             net: true,
             vsock: false,

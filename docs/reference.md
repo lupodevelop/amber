@@ -64,6 +64,7 @@ Creating a formatted disk needs Docker.
 
 A writable disk belongs to one machine at a time, and a second one that asks for it
 does not start. Any number of machines can share a disk attached with `:ro`.
+Snapshots and templates can only have `:ro` disks. Do not change those afterwards.
 
 ## Environment variables
 
