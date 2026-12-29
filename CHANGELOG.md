@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The Claude plugin checks the release's checksums.
+
 ## 0.3.0
 
 - `amber run` takes `-p`, `--vcpus`, `--ram` and `--no-net` for each VM.
