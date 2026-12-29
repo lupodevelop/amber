@@ -1,8 +1,8 @@
 //! Token-bucket I/O rate limiting (Firecracker-shaped, simplified).
 //!
 //! A bucket holds up to one second of rate as burst and refills continuously.
-//! Two consumption styles match the two device paths: `throttle` blocks until
-//! the tokens exist (guest-visible backpressure — the device just looks slow),
+//! Two consumption styles match the two device paths: `debit` always takes them and
+//! says how long to wait (guest-visible backpressure: the device just looks slow),
 //! `try_take` never blocks (receive paths defer the frame and retry on the next
 //! pump instead). Unset knobs mean unlimited; rate limiting is opt-in.
 
@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 pub struct TokenBucket {
     /// Refill rate in bytes/second; the burst capacity is one second of it.
     rate: f64,
-    /// Current tokens. May go negative under `throttle` (the deficit is the
-    /// time debt we sleep off), never above the burst capacity.
+    /// Current tokens, never above the burst capacity.
     tokens: f64,
+    /// When `tokens` was last brought up to date. In the future while a debt is unpaid.
     last: Instant,
 }
 
@@ -42,7 +42,7 @@ impl TokenBucket {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64();
         self.tokens = (self.tokens + dt * self.rate).min(self.rate);
-        self.last = now;
+        self.last = self.last.max(now);
     }
 
     /// Take `bytes` now if the bucket has them; false defers the I/O.
@@ -59,25 +59,17 @@ impl TokenBucket {
     /// Take `bytes` and return how long the caller must wait to clear the deficit
     /// (None if the bucket covered it). Does NOT sleep — the caller sleeps once it
     /// has released any locks it holds. `last` is advanced to when the debt clears
-    /// so a later refill doesn't double-credit the wait.
+    /// so a later refill doesn't double-credit the wait. Debts add up: the latest
+    /// result covers the earlier ones too.
     pub fn debit(&mut self, bytes: u64) -> Option<Duration> {
         self.refill();
         self.tokens -= bytes as f64;
         if self.tokens < 0.0 {
-            let wait = Duration::from_secs_f64(-self.tokens / self.rate);
+            self.last += Duration::from_secs_f64(-self.tokens / self.rate);
             self.tokens = 0.0;
-            self.last = Instant::now() + wait;
-            Some(wait)
+            Some(self.last.saturating_duration_since(Instant::now()))
         } else {
             None
-        }
-    }
-
-    /// Take `bytes`, sleeping off any deficit first. The caller is the vcpu
-    /// thread inside a device notify, so the guest simply sees a slower device.
-    pub fn throttle(&mut self, bytes: u64) {
-        if let Some(wait) = self.debit(bytes) {
-            std::thread::sleep(wait);
         }
     }
 }
@@ -110,14 +102,14 @@ mod tests {
     }
 
     #[test]
-    fn throttle_sleeps_off_the_deficit() {
-        let mut b = TokenBucket::new(20 * 1024); // 20 KiB/s
-        b.throttle(20 * 1024); // drain the burst, no sleep
-        let t0 = Instant::now();
-        b.throttle(2 * 1024); // deficit: 2 KiB at 20 KiB/s ≈ 100 ms
-        let dt = t0.elapsed();
-        assert!(dt >= Duration::from_millis(60), "slept only {dt:?}");
-        assert!(dt < Duration::from_secs(1), "slept {dt:?}");
+    fn debts_add_up_when_nobody_slept_in_between() {
+        let mut b = TokenBucket::new(1000);
+        b.debit(1000);
+        let first = b.debit(500).unwrap();
+        let both = b.debit(500).unwrap();
+        assert!(first <= Duration::from_millis(500));
+        assert!(both > Duration::from_millis(900), "{both:?}");
+        assert!(!b.try_take(1), "a debt not slept off yet gives no credit");
     }
 
     #[test]

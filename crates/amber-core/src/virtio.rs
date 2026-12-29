@@ -522,6 +522,8 @@ pub struct BlkDevice {
     writable: bool,
     /// I/O-rate cap (`AMBER_DISK_BPS`); None = unlimited.
     limit: Option<crate::limiter::TokenBucket>,
+    /// How long the vcpu must sleep to honor `limit`, once it holds no lock.
+    debt: Option<std::time::Duration>,
 }
 
 impl BlkDevice {
@@ -574,6 +576,7 @@ impl BlkDevice {
             capacity_sectors: bytes / SECTOR,
             writable,
             limit: crate::limiter::TokenBucket::from_env("AMBER_DISK_BPS"),
+            debt: None,
         })
     }
 
@@ -607,6 +610,10 @@ impl VirtioDevice for BlkDevice {
         }
     }
 
+    fn take_throttle(&mut self) -> Option<std::time::Duration> {
+        self.debt.take()
+    }
+
     /// Chain is [header(RO), data..., status(WO,1)]. IN fills the device-writable
     /// data buffers from disk; OUT drains the device-readable ones to disk; FLUSH
     /// fsyncs. The used-ring length is the bytes written back into guest RAM (the
@@ -621,19 +628,17 @@ impl VirtioDevice for BlkDevice {
         let data = &bufs[1..status_idx];
         let mut written = 0u32;
 
-        // Rate cap: pay for the whole transfer up front. Blocking here is the
-        // backpressure — the guest is inside the notify and sees a slow disk.
-        let rate = |limit: &mut Option<crate::limiter::TokenBucket>, want_writable: bool| {
-            if let Some(l) = limit {
-                let total: u64 =
-                    data.iter().filter(|b| b.writable == want_writable).map(|b| b.len as u64).sum();
-                l.throttle(total);
-            }
-        };
+        if let (Some(limit), Self::T_IN | Self::T_OUT) = (&mut self.limit, req_type) {
+            let total = data
+                .iter()
+                .filter(|b| b.writable == (req_type == Self::T_IN))
+                .map(|b| b.len as u64)
+                .sum();
+            self.debt = limit.debit(total).or(self.debt);
+        }
 
         let status = match req_type {
             Self::T_IN => {
-                rate(&mut self.limit, true);
                 // Guest-controlled `sector`/lengths: wrap rather than panic in an
                 // overflow-checked build. An out-of-range offset just makes the
                 // bounds-checked disk read/RAM write a no-op — memory-safe either way.
@@ -648,7 +653,6 @@ impl VirtioDevice for BlkDevice {
                 Self::S_OK
             }
             Self::T_OUT if self.writable => {
-                rate(&mut self.limit, false);
                 let mut offset = sector.wrapping_mul(SECTOR);
                 let total: u64 = data.iter().filter(|b| !b.writable).map(|b| b.len as u64).sum();
                 // A write past the end would grow the host file.
@@ -1227,9 +1231,14 @@ mod tests {
         r.write_u32(DATA, BlkDevice::T_IN);
         r.write(DATA + 8, &0u64.to_le_bytes());
         let t0 = std::time::Instant::now();
-        let written = blk.handle(0, &r, &blk_chain(2048));
-        assert!(t0.elapsed() >= std::time::Duration::from_millis(60));
-        assert_eq!(written, 2048 + 1); // request completed in full
+        assert_eq!(blk.handle(0, &r, &blk_chain(1024)), 1024 + 1);
+        assert_eq!(blk.handle(0, &r, &blk_chain(1024)), 1024 + 1);
+        r.write_u32(DATA, BlkDevice::T_FLUSH);
+        blk.handle(0, &r, &blk_chain(0));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50), "slept with the lock held");
+        let debt = blk.take_throttle().expect("both transfers are owed");
+        assert!(debt >= std::time::Duration::from_millis(60), "{debt:?}");
+        assert!(blk.take_throttle().is_none());
         std::fs::remove_file(&path).ok();
     }
 
