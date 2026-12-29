@@ -45,6 +45,8 @@ jobs:
       - name: install Kani
         run: |
           cargo install kani-verifier --version "$KANI_VERSION" --locked
+          # The setup downloads its bundle with curl, once; retry when the server is busy.
+          echo "retry = 5" >> ~/.curlrc
           cargo kani setup
       - name: check proofs
         run: cargo kani -p amber-core -p amber-hvf -j --output-format terse
