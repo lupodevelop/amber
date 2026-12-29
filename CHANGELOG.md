@@ -42,6 +42,8 @@
   port, or a program in the guest, could wait forever.
 - Forwarded ports accept connections from the host only. Use `-p 0.0.0.0:8080:80` to
   let other machines connect, as before.
+- `amber exec` passes several arguments on as they are, so `-- sh -c "echo a b"` works.
+  Put pipes and other shell syntax in a single argument.
 - The install script checks the release's checksums.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 
