@@ -116,7 +116,7 @@ pub enum Reply {
     Error { message: String },
     /// RSS samples per VM id, in bytes, oldest first.
     History { series: Vec<(String, Vec<u64>)>, interval_secs: u64 },
-    /// Manifest templates and their warm pools.
+    /// Manifest templates, and built ones with their warm pools.
     Templates { templates: Vec<TemplateInfo>, pool_target: usize },
 }
 
@@ -205,7 +205,7 @@ impl std::str::FromStr for PortMap {
     }
 }
 
-/// A template from `amber.toml`, plus how many warm forks are staged for it.
+/// A template from `amber.toml`, or a built one that `fork` has used.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct TemplateInfo {
     pub name: String,
@@ -213,8 +213,9 @@ pub struct TemplateInfo {
     /// Per-VM RAM ceiling in bytes, as the template declares it.
     pub ram_bytes: u64,
     pub vcpus: u32,
-    /// Warm forks currently staged and waiting in the pool.
-    pub warm: usize,
+    /// Warm forks staged in the pool. None for an `amber.toml` entry: only a built
+    /// template has a pool.
+    pub warm: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

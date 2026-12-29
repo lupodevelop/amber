@@ -178,12 +178,49 @@ fn vm_ram_bytes(target: &str) -> u64 {
         .unwrap_or(DEFAULT_MEM_BYTES)
 }
 
+/// What the dashboard lists: the images named in the manifest, then the template
+/// directories in the pool with their number of `staged` forks.
+fn list_templates(
+    manifest: &crate::manifest::Manifest,
+    staged: std::collections::BTreeMap<String, usize>,
+) -> Vec<proto::TemplateInfo> {
+    let mut named: Vec<_> = manifest
+        .template
+        .iter()
+        .map(|(name, t)| proto::TemplateInfo {
+            name: name.clone(),
+            image: t.image.clone(),
+            ram_bytes: t
+                .ram_cap
+                .as_deref()
+                .and_then(crate::manifest::parse_size)
+                .map_or(DEFAULT_MEM_BYTES, |b| b as u64),
+            vcpus: t.vcpus.unwrap_or(1),
+            warm: None,
+        })
+        .collect();
+    named.sort_by(|a, b| a.name.cmp(&b.name));
+    named.extend(staged.into_iter().map(|(dir, warm)| {
+        let meta = snapshot_meta(&dir);
+        proto::TemplateInfo {
+            ram_bytes: meta.as_ref().map_or(DEFAULT_MEM_BYTES, |m| m.mem_size),
+            vcpus: meta.map_or(1, |m| m.vcpus as u32),
+            name: dir,
+            image: String::new(),
+            warm: Some(warm),
+        }
+    }));
+    named
+}
+
+fn snapshot_meta(template: &str) -> Option<amber_core::snapshot::Meta> {
+    let meta = std::fs::read(std::path::Path::new(template).join("meta.json")).ok()?;
+    serde_json::from_slice(&meta).ok()
+}
+
 /// The options of a fork of `template`: its RAM is the size of the snapshot.
 fn fork_opts(template: &str) -> RunOpts {
-    let meta = std::fs::read(std::path::Path::new(template).join("meta.json")).ok();
-    let meta: Option<amber_core::snapshot::Meta> =
-        meta.and_then(|b| serde_json::from_slice(&b).ok());
-    RunOpts { ram_mib: meta.map(|m| m.mem_size.div_ceil(1 << 20)), ..Default::default() }
+    RunOpts { ram_mib: snapshot_meta(template).map(|m| m.mem_size.div_ceil(1 << 20)), ..Default::default() }
 }
 
 /// The fleet RAM ceiling from `[fleet].ram_budget`, if set.
@@ -984,26 +1021,9 @@ fn handle(
 
     match req {
         Request::Templates => {
-            // The manifest is the source of truth for what exists; the pool map
-            // says which of them have warm forks staged right now.
             let manifest = crate::manifest::Manifest::load().unwrap_or_default();
-            let staged = pool.locked().clone();
-            let templates = manifest
-                .template
-                .iter()
-                .map(|(name, t)| proto::TemplateInfo {
-                    name: name.clone(),
-                    image: t.image.clone(),
-                    ram_bytes: t
-                        .ram_cap
-                        .as_deref()
-                        .and_then(crate::manifest::parse_size)
-                        .map(|b| b as u64)
-                        .unwrap_or(DEFAULT_MEM_BYTES),
-                    vcpus: t.vcpus.unwrap_or(1),
-                    warm: staged.get(name).map_or(0, |v| v.len()),
-                })
-                .collect();
+            let staged = pool.locked().iter().map(|(t, ids)| (t.clone(), ids.len())).collect();
+            let templates = list_templates(&manifest, staged);
             write_reply(
                 &mut stream,
                 &Reply::Templates { templates, pool_target: pool_target() },
@@ -1991,5 +2011,15 @@ mod tests {
         prepare_socket_dir(&dir, true).unwrap();
         assert_eq!(mode(&dir), 0o700, "our own directory is made private again");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn templates_show_the_forks_staged_for_their_directory() {
+        let manifest: crate::manifest::Manifest =
+            toml::from_str("[template.py]\nimage = \"python:3\"\nvcpus = 2").unwrap();
+        let staged = [("/t/box".to_string(), 1), ("/t/cold".to_string(), 0)].into();
+        let list = list_templates(&manifest, staged);
+        let seen: Vec<_> = list.iter().map(|t| (t.name.as_str(), t.warm, t.vcpus)).collect();
+        assert_eq!(seen, [("py", None, 2), ("/t/box", Some(1), 1), ("/t/cold", Some(0), 1)]);
     }
 }
