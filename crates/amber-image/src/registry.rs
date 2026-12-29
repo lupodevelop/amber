@@ -205,27 +205,7 @@ impl Client {
         // buffering the whole (possibly hostile) blob in memory. The temp name
         // means a cache hit is always a complete, verified file.
         let tmp = cache_dir.join(format!("{hex}.partial"));
-        let mut out = std::fs::File::create(&tmp)?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut total: u64 = 0;
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            if total > MAX_BLOB {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(Error::Registry(format!("blob {hex} exceeds {MAX_BLOB} bytes")));
-            }
-            hasher.update(&buf[..n]);
-            out.write_all(&buf[..n])?;
-        }
-        out.flush()?;
-        drop(out);
-
-        let got = hex::encode(hasher.finalize());
+        let got = write_blob(&mut reader, &tmp)?;
         if got != hex {
             let _ = std::fs::remove_file(&tmp);
             return Err(Error::Digest {
@@ -247,9 +227,34 @@ fn sha256_hex(digest: &str) -> Result<&str> {
         .ok_or_else(|| Error::Registry(format!("unsupported digest {digest:?}")))
 }
 
+pub(crate) fn sha256_of(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Write a blob of at most `MAX_BLOB` bytes to `path` and return its sha256.
+pub(crate) fn write_blob(from: &mut impl Read, path: &Path) -> Result<String> {
+    let mut out = std::fs::File::create(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = from.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hex::encode(hasher.finalize()));
+        }
+        total += n as u64;
+        if total > MAX_BLOB {
+            let _ = std::fs::remove_file(path);
+            return Err(Error::Registry(format!("a blob exceeds {MAX_BLOB} bytes")));
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+    }
+}
+
 fn verify_digest(digest: &str, body: &[u8]) -> Result<()> {
     let want = sha256_hex(digest)?;
-    let got = hex::encode(Sha256::digest(body));
+    let got = sha256_of(body);
     if got != want {
         return Err(Error::Digest { want: want.to_string(), got });
     }
@@ -303,6 +308,7 @@ pub(crate) fn parse_config(body: &[u8]) -> Result<ImageConfig> {
         entrypoint: str_list(&c["Entrypoint"]),
         cmd: str_list(&c["Cmd"]),
         env: str_list(&c["Env"]),
+        diff_ids: str_list(&v["rootfs"]["diff_ids"]),
         working_dir: c["WorkingDir"].as_str().filter(|s| !s.is_empty()).map(String::from),
     })
 }

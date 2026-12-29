@@ -11,7 +11,7 @@ mod flatten;
 mod pack;
 mod registry;
 
-use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub use cpio::Cpio;
@@ -60,7 +60,13 @@ pub struct ImageConfig {
     pub cmd: Vec<String>,
     pub env: Vec<String>,
     pub working_dir: Option<String>,
+    /// Digests of the uncompressed layers, in order.
+    #[serde(skip)]
+    pub diff_ids: Vec<String>,
 }
+
+/// Largest manifest or config read from an image tar.
+const MAX_JSON: u64 = 8 * 1024 * 1024;
 
 impl ImageConfig {
     /// The argv to run when the caller gives none: entrypoint followed by cmd.
@@ -117,8 +123,6 @@ pub fn build(reference: &str, cache_dir: &Path, refresh: bool) -> Result<Built> 
         .to_string();
     ref_store(&refs_path, reference, &id);
 
-    let base = bases.join(format!("{id}.sqfs"));
-    let cfg_path = bases.join(format!("{id}.json"));
     if let Some(built) = load_built(&bases, &id) {
         log::info!("image cache hit {}", short(&id));
         return Ok(built);
@@ -134,19 +138,28 @@ pub fn build(reference: &str, cache_dir: &Path, refresh: bool) -> Result<Built> 
         layers.push(client.fetch_blob(&layer.digest, &blobs)?);
     }
 
+    pack_image(&id, config, &layers, &bases)
+}
+
+/// Turn an image's layers into the base stored under `id`, the digest of its config.
+/// The layers have to be the ones that config lists: otherwise any image could claim
+/// another's config and take its place in the cache.
+fn pack_image(id: &str, config: ImageConfig, layers: &[PathBuf], bases: &Path) -> Result<Built> {
+    flatten::verify_layers(layers, &config.diff_ids)?;
+
     // Concurrent builds (amberd spawns VMs in parallel) must not collide: flatten
     // into a per-build temp dir and pack to a temp file renamed into place.
     let stamp = std::process::id();
     let rootfs = bases.join(format!("rootfs-{id}.{stamp}"));
+    let base = bases.join(format!("{id}.sqfs"));
     let base_tmp = bases.join(format!("{id}.{stamp}.tmp"));
-    flatten::flatten(&layers, &rootfs)?;
+    flatten::flatten(layers, &rootfs)?;
     pack::pack_squashfs(&rootfs, &base_tmp)?;
     std::fs::rename(&base_tmp, &base)?;
     let _ = flatten::remove_tree(&rootfs);
 
     let json = serde_json::to_string(&config).map_err(|e| Error::Json(e.to_string()))?;
-    std::fs::write(&cfg_path, json)?;
-
+    std::fs::write(bases.join(format!("{id}.json")), json)?;
     Ok(Built { base, config })
 }
 
@@ -159,10 +172,10 @@ fn build_local(tar_path: &str, cache_dir: &Path) -> Result<Built> {
     std::fs::create_dir_all(&blobs)?;
     let refs_path = cache_dir.join("refs.json");
 
-    // manifest.json: the config blob and the ordered layer blobs, as tar members
-    // (`blobs/sha256/<hex>`). The config digest (its hex) is the content id.
-    let (config_member, layer_members) = read_save_manifest(tar_path)?;
-    let id = config_member.rsplit('/').next().unwrap_or(&config_member).to_string();
+    // The content id is the digest of the config itself, whatever its member is called.
+    let (config_member, layer_members) = parse_save_manifest(&read_member(tar_path, "manifest.json")?)?;
+    let config = read_member(tar_path, &config_member)?;
+    let id = registry::sha256_of(&config);
 
     if let Some(built) = load_built(&bases, &id) {
         ref_store(&refs_path, tar_path, &id);
@@ -171,47 +184,25 @@ fn build_local(tar_path: &str, cache_dir: &Path) -> Result<Built> {
     }
 
     log::info!("building local image {tar_path}");
-    let mut want: std::collections::HashSet<&str> =
-        layer_members.iter().map(String::as_str).collect();
-    want.insert(&config_member);
-    let extracted = extract_members(tar_path, &want, &blobs)?;
-    let member = |m: &str| -> Result<PathBuf> {
-        extracted
-            .get(m)
-            .cloned()
-            .ok_or_else(|| Error::Registry(format!("image tar missing blob {m}")))
-    };
-
-    let config = registry::parse_config(&std::fs::read(member(&config_member)?)?)?;
-    let layers: Vec<PathBuf> = layer_members.iter().map(|m| member(m)).collect::<Result<_>>()?;
-
-    let stamp = std::process::id();
-    let rootfs = bases.join(format!("rootfs-{id}.{stamp}"));
-    let base = bases.join(format!("{id}.sqfs"));
-    let base_tmp = bases.join(format!("{id}.{stamp}.tmp"));
-    flatten::flatten(&layers, &rootfs)?;
-    pack::pack_squashfs(&rootfs, &base_tmp)?;
-    std::fs::rename(&base_tmp, &base)?;
-    let _ = flatten::remove_tree(&rootfs);
-
-    let json = serde_json::to_string(&config).map_err(|e| Error::Json(e.to_string()))?;
-    std::fs::write(bases.join(format!("{id}.json")), json)?;
+    let config = registry::parse_config(&config)?;
+    let layers = extract_layers(tar_path, &layer_members, &blobs)?;
+    let built = pack_image(&id, config, &layers, &bases)?;
     ref_store(&refs_path, tar_path, &id);
-    Ok(Built { base, config })
+    Ok(built)
 }
 
-/// Read `manifest.json` from a docker-save tar: `(config_member, layer_members)`.
-fn read_save_manifest(tar_path: &str) -> Result<(String, Vec<String>)> {
+/// The contents of one small member of a tar.
+fn read_member(tar_path: &str, name: &str) -> Result<Vec<u8>> {
     let mut ar = tar::Archive::new(std::fs::File::open(tar_path)?);
-    for entry in ar.entries()? {
-        let mut e = entry?;
-        if e.path()?.to_string_lossy() == "manifest.json" {
+    for entry in ar.entries_with_seek()? {
+        let e = entry?;
+        if e.path()?.to_string_lossy() == name {
             let mut buf = Vec::new();
-            io::copy(&mut e, &mut buf)?;
-            return parse_save_manifest(&buf);
+            e.take(MAX_JSON).read_to_end(&mut buf)?;
+            return Ok(buf);
         }
     }
-    Err(Error::Registry("no manifest.json in image tar".into()))
+    Err(Error::Registry(format!("no {name} in image tar")))
 }
 
 /// The pure JSON half of `read_save_manifest`: the first entry's `Config` blob
@@ -231,27 +222,26 @@ fn parse_save_manifest(json: &[u8]) -> Result<(String, Vec<String>)> {
     Ok((config, layers))
 }
 
-/// Extract the named members of a tar into `dest`, keyed by member path. Each
-/// lands at `dest/<basename>` (the blob's sha256), so repeats are deduped.
-fn extract_members(
-    tar_path: &str,
-    want: &std::collections::HashSet<&str>,
-    dest: &Path,
-) -> Result<std::collections::HashMap<String, PathBuf>> {
+/// Extract an image tar's layers into `blobs` and return them in order. Each is named
+/// by the digest of its contents: a member's own name can be `layer.tar` for all of them.
+fn extract_layers(tar_path: &str, members: &[String], blobs: &Path) -> Result<Vec<PathBuf>> {
     let mut ar = tar::Archive::new(std::fs::File::open(tar_path)?);
-    let mut out = std::collections::HashMap::new();
-    for entry in ar.entries()? {
+    let mut found = std::collections::HashMap::new();
+    for entry in ar.entries_with_seek()? {
         let mut e = entry?;
         let member = e.path()?.to_string_lossy().into_owned();
-        if want.contains(member.as_str()) {
-            let name = member.rsplit('/').next().unwrap_or(&member);
-            let path = dest.join(name);
-            let mut w = std::fs::File::create(&path)?;
-            io::copy(&mut e, &mut w)?;
-            out.insert(member, path);
+        if members.contains(&member) {
+            let tmp = blobs.join(format!("local-{}.partial", std::process::id()));
+            let digest = registry::write_blob(&mut e, &tmp)?;
+            let path = blobs.join(digest);
+            std::fs::rename(&tmp, &path)?;
+            found.insert(member, path);
         }
     }
-    Ok(out)
+    let layer = |m: &String| {
+        found.get(m).cloned().ok_or_else(|| Error::Registry(format!("image tar missing blob {m}")))
+    };
+    members.iter().map(layer).collect()
 }
 
 fn short(id: &str) -> &str {
@@ -302,6 +292,88 @@ mod tests {
         let id = "aaaaaaaaaaa\u{1F980}"; // byte 12 falls inside the multibyte char
         let _ = short(id); // would panic slicing &id[..12] before the fix
         assert_eq!(short("0123456789abcdef"), "0123456789ab");
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(bytes))
+    }
+
+    fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (path, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, path, *data).unwrap();
+        }
+        tar.into_inner().unwrap()
+    }
+
+    fn config_for(layers: &[&[u8]]) -> Vec<u8> {
+        let ids: Vec<_> = layers.iter().map(|l| format!("sha256:{}", sha(l))).collect();
+        serde_json::json!({ "config": {}, "rootfs": { "diff_ids": ids } }).to_string().into_bytes()
+    }
+
+    /// A directory of its own for one test, removed when the test passes.
+    fn in_temp_dir(name: &str, test: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("amber-image-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        test(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The cache is keyed by the config, so its digest must vouch for the layers too.
+    #[test]
+    fn an_image_cannot_take_the_place_of_another_in_the_cache() {
+        in_temp_dir("impostor", |dir| {
+            let honest = tar_of(&[("bin/sh", b"shell")]);
+            let evil = tar_of(&[("bin/sh", b"backdoor")]);
+            let config = config_for(&[&honest]);
+            let victim = sha(&config);
+            let manifest = format!(r#"[{{"Config":"{victim}","Layers":["layer.tar"]}}]"#);
+            let image = dir.join("image.tar");
+            let members: [(&str, &[u8]); 3] =
+                [("manifest.json", manifest.as_bytes()), (&victim, &config), ("layer.tar", &evil)];
+            std::fs::write(&image, tar_of(&members)).unwrap();
+
+            let cache = dir.join("cache");
+            let refused = build_local(image.to_str().unwrap(), &cache);
+            assert!(matches!(refused.err(), Some(Error::Digest { .. })));
+            assert!(load_built(&cache.join("bases"), &victim).is_none());
+        });
+    }
+
+    #[test]
+    fn layers_that_share_a_file_name_stay_apart() {
+        in_temp_dir("same-name", |dir| {
+            let image = dir.join("image.tar");
+            let members: [(&str, &[u8]); 2] = [("b/layer.tar", b"second"), ("a/layer.tar", b"first")];
+            std::fs::write(&image, tar_of(&members)).unwrap();
+            let order = ["a/layer.tar".to_string(), "b/layer.tar".to_string()];
+            let layers = extract_layers(image.to_str().unwrap(), &order, dir).unwrap();
+            let contents: Vec<_> = layers.iter().map(|l| std::fs::read(l).unwrap()).collect();
+            assert_eq!(contents, [&b"first"[..], b"second"]);
+
+            let missing = ["c/layer.tar".to_string()];
+            assert!(extract_layers(image.to_str().unwrap(), &missing, dir).is_err());
+        });
+    }
+
+    #[test]
+    fn layers_are_checked_uncompressed_and_in_order() {
+        in_temp_dir("diff-ids", |dir| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, b"zipped").unwrap();
+            let (a, b) = (dir.join("a"), dir.join("b"));
+            std::fs::write(&a, gz.finish().unwrap()).unwrap();
+            std::fs::write(&b, b"plain").unwrap();
+            let ids = [b"zipped" as &[u8], b"plain"].map(|l| format!("sha256:{}", sha(l)));
+
+            assert!(flatten::verify_layers(&[a.clone(), b.clone()], &ids).is_ok());
+            assert!(flatten::verify_layers(&[b, a.clone()], &ids).is_err(), "swapped");
+            assert!(flatten::verify_layers(&[a], &ids).is_err(), "one missing");
+        });
     }
 
     #[test]

@@ -7,8 +7,9 @@
 //! that need root (device/fifo nodes) are skipped — a guest gets its `/dev` from
 //! devtmpfs, not the image.
 
-use crate::Result;
+use crate::{Error, Result};
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -28,6 +29,33 @@ pub fn flatten(layers: &[PathBuf], dest: &Path) -> Result<()> {
     flatten_limited(layers, dest, MAX_TOTAL_BYTES)
 }
 
+/// Registry layers are gzipped; a local `docker save` tar is plain tar. Sniff the
+/// gzip magic and pick the reader accordingly.
+fn open_layer(layer: &Path) -> Result<Box<dyn Read>> {
+    let mut file = fs::File::open(layer)?;
+    let mut magic = [0u8; 2];
+    let gzipped = file.read(&mut magic)? == 2 && magic == [0x1f, 0x8b];
+    file.seek(SeekFrom::Start(0))?;
+    Ok(if gzipped { Box::new(GzDecoder::new(file)) } else { Box::new(file) })
+}
+
+/// Check that `layers`, uncompressed, are the ones listed in `diff_ids`.
+pub fn verify_layers(layers: &[PathBuf], diff_ids: &[String]) -> Result<()> {
+    if layers.len() != diff_ids.len() {
+        let (n, listed) = (layers.len(), diff_ids.len());
+        return Err(Error::Registry(format!("image has {n} layers but its config lists {listed}")));
+    }
+    for (layer, want) in layers.iter().zip(diff_ids) {
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut open_layer(layer)?.take(MAX_TOTAL_BYTES), &mut hasher)?;
+        let got = format!("sha256:{}", hex::encode(hasher.finalize()));
+        if got != *want {
+            return Err(Error::Digest { want: want.clone(), got });
+        }
+    }
+    Ok(())
+}
+
 fn flatten_limited(layers: &[PathBuf], dest: &Path, max_total: u64) -> Result<()> {
     if dest.exists() {
         remove_tree(dest)?;
@@ -41,18 +69,7 @@ fn flatten_limited(layers: &[PathBuf], dest: &Path, max_total: u64) -> Result<()
     let mut dir_modes = BTreeMap::new();
 
     for layer in layers {
-        // Registry layers are gzipped; a local `docker save` tar is plain tar.
-        // Sniff the gzip magic and pick the reader accordingly.
-        let mut file = fs::File::open(layer)?;
-        let mut magic = [0u8; 2];
-        let gzipped = file.read(&mut magic)? == 2 && magic == [0x1f, 0x8b];
-        file.seek(SeekFrom::Start(0))?;
-        let reader: Box<dyn Read> = if gzipped {
-            Box::new(GzDecoder::new(file))
-        } else {
-            Box::new(file)
-        };
-        let mut archive = tar::Archive::new(reader);
+        let mut archive = tar::Archive::new(open_layer(layer)?);
         for entry in archive.entries()? {
             let mut entry = entry?;
             let path = entry.path()?.into_owned();
