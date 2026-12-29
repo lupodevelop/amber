@@ -881,13 +881,22 @@ fn sample_rss(reg: &Registry) {
     }
 }
 
+/// Create the socket's directory, open to its owner only. One that already exists is
+/// left alone unless it is `ours`: `XDG_RUNTIME_DIR` can be a directory that other users
+/// need, such as `/run`.
+fn prepare_socket_dir(dir: &std::path::Path, ours: bool) -> io::Result<()> {
+    if !dir.is_dir() || ours {
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 pub fn serve() -> io::Result<()> {
     raise_fd_limit();
     let sock = proto::socket_path();
-    // Restrict the socket to the owner: a 0700 parent dir and a 0600 socket.
     if let Some(parent) = sock.parent() {
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        prepare_socket_dir(parent, std::env::var_os("XDG_RUNTIME_DIR").is_none())?;
     }
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
@@ -1964,5 +1973,23 @@ mod tests {
         reg.locked().insert("vm1".to_string(), fake_entry("vm1"));
         assert!(!release(&reg, "vm1")); // control is None
         assert!(!release(&reg, "missing"));
+    }
+
+    #[test]
+    fn socket_dir_is_private_but_a_shared_one_keeps_its_mode() {
+        let mode = |d: &std::path::Path| d.metadata().unwrap().permissions().mode() & 0o777;
+        let dir = std::env::temp_dir().join(format!("amber-sockdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        prepare_socket_dir(&dir, false).unwrap();
+        assert_eq!(mode(&dir), 0o700, "a new directory is private");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_socket_dir(&dir, false).unwrap();
+        assert_eq!(mode(&dir), 0o755, "someone else's directory is untouched");
+
+        prepare_socket_dir(&dir, true).unwrap();
+        assert_eq!(mode(&dir), 0o700, "our own directory is made private again");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

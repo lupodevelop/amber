@@ -43,6 +43,8 @@
   512 MiB, and stop an idle pooled copy when they need its share.
 - `amber fork` keeps running; it stopped after about five seconds. Rebuild templates
   to get this.
+- The daemon no longer changes the mode of an existing `XDG_RUNTIME_DIR`. With `/run`, it
+  locked other users out of name lookups.
 - DNS in the guest no longer stops working after many unanswered queries.
 - Closed and refused connections are reported to the other side. A client of a forwarded
   port, or a program in the guest, could wait forever.
