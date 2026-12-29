@@ -24,6 +24,8 @@
 - Guests can no longer reach private networks unless `AMBER_NET_ALLOW_PRIVATE=1`
   is set. The host itself and cloud metadata addresses are always refused.
 - A guest can no longer make the host queue unlimited network or vsock data.
+- A guest now sees when the host closes a vsock connection. A machine can have 256 open
+  at a time.
 - `amber balloon` no longer discards memory the guest still uses on macOS, and it now
   gives memory back on Linux.
 - A VM on macOS gives memory back to the host by itself after the guest frees it, and
