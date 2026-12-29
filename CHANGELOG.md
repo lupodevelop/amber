@@ -27,6 +27,8 @@
 - A VM on macOS gives memory back to the host by itself after the guest frees it, and
   the guest sees its root disk as read-only. Both were lost because a zero written by
   the guest to a device could arrive as another value.
+- A data disk in use by a VM can no longer be attached to another one, unless both
+  attach it with `:ro`. Sharing it corrupted the filesystem.
 - The install script checks the release's checksums.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 

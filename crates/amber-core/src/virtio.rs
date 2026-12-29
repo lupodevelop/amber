@@ -10,7 +10,7 @@
 
 use crate::memory::GuestRam;
 use crate::{Error, Result};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -538,12 +538,23 @@ impl BlkDevice {
         Self::open_with(path, true)
     }
 
+    /// The lock lasts as long as the open file, so it goes away with the VM even
+    /// if that is killed. A writer excludes everyone else, readers share.
     fn open_with(path: &Path, writable: bool) -> Result<Self> {
         let disk = std::fs::OpenOptions::new()
             .read(true)
             .write(writable)
             .open(path)
             .map_err(|e| Error::Device(format!("open {}: {e}", path.display())))?;
+        let locked = if writable { disk.try_lock() } else { disk.try_lock_shared() };
+        match locked {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(Error::Device(format!("{} is in use by another VM", path.display())))
+            }
+            // Some network filesystems have no locks: the disk is still usable.
+            Err(TryLockError::Error(e)) => log::warn!("cannot lock {}: {e}", path.display()),
+        }
         let bytes = disk
             .metadata()
             .map_err(|e| Error::Device(format!("stat disk: {e}")))?
@@ -1272,10 +1283,25 @@ mod tests {
     fn blk_advertises_ro_feature_only_when_readonly() {
         let path = tmp("blk-feat.img");
         std::fs::write(&path, vec![0u8; 512]).unwrap();
-        let ro = BlkDevice::open(&path).unwrap();
-        let rw = BlkDevice::open_writable(&path).unwrap();
-        assert_eq!(ro.device_features(0) & BlkDevice::F_RO, BlkDevice::F_RO);
-        assert_eq!(rw.device_features(0) & BlkDevice::F_RO, 0);
+        let ro = |d: BlkDevice| d.device_features(0) & BlkDevice::F_RO != 0;
+        assert!(ro(BlkDevice::open(&path).unwrap()));
+        assert!(!ro(BlkDevice::open_writable(&path).unwrap()));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn blk_writable_disk_has_a_single_user() {
+        let path = tmp("blk-lock.img");
+        std::fs::write(&path, vec![0u8; 512]).unwrap();
+        let first = BlkDevice::open_writable(&path).unwrap();
+        assert!(BlkDevice::open_writable(&path).is_err(), "second writer");
+        assert!(BlkDevice::open(&path).is_err(), "reader next to a writer");
+        drop(first);
+        let reader = BlkDevice::open(&path).unwrap();
+        let other = BlkDevice::open(&path).expect("readers share the disk");
+        assert!(BlkDevice::open_writable(&path).is_err(), "writer next to readers");
+        drop((reader, other));
+        BlkDevice::open_writable(&path).expect("free again");
         std::fs::remove_file(&path).ok();
     }
 
