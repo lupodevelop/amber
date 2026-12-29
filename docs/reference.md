@@ -17,8 +17,9 @@ a signal ended it. If the guest stops before the command ends, they return 1.
 [`amber.toml`](configuration.md). An image can also be the path of a file written
 by `docker save`.
 
-`exec` joins its arguments with spaces and passes them to a shell in the guest.
-Quote the whole command: `amber exec ./box -- 'sh -c "echo a b"'`.
+A single argument to `exec` is run by a shell in the guest, so it can hold pipes and
+variables: `amber exec ./box -- 'ls | wc -l'`. Several are a program and its arguments,
+passed on as they are: `amber exec ./box -- sh -c "echo a b"`.
 
 ### Options for `run`
 

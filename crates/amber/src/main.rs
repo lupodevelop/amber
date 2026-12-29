@@ -1000,7 +1000,7 @@ fn cmd_exec(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let cmd = match split {
-        Some(i) => args[i + 1..].join(" "),
+        Some(i) => shell_line(&args[i + 1..]),
         None => String::new(),
     };
     if cmd.is_empty() {
@@ -1283,6 +1283,15 @@ fn fmt_age(secs: u64) -> String {
     }
 }
 
+/// The line `exec` gives to the guest's shell. A single argument is shell code already;
+/// several are a program and its arguments, which must reach it as they are.
+fn shell_line(args: &[String]) -> String {
+    match args {
+        [line] => line.clone(),
+        _ => args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" "),
+    }
+}
+
 /// POSIX single-quote escaping: wrap in '...' and escape embedded quotes.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -1344,7 +1353,19 @@ fn run(_vm: Vm) -> amber_core::Result<Option<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_byte, parse_run_opts};
+    use super::{exit_byte, parse_run_opts, shell_line};
+
+    #[test]
+    fn exec_keeps_its_arguments_apart() {
+        let sent = |args: &[&str]| shell_line(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert_eq!(sent(&["echo $((6*7)) | cat"]), "echo $((6*7)) | cat");
+        assert_eq!(sent(&[]), "");
+
+        let args = ["a b", "$HOME", "it's", "", "*", "x;y"];
+        let line = sent(&[&["printf", "<%s>"][..], &args].concat());
+        let out = std::process::Command::new("sh").args(["-c", &line]).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "<a b><$HOME><it's><><*><x;y>");
+    }
 
     fn parse(line: &str) -> Result<(amber_proto::RunOpts, Option<String>), String> {
         parse_run_opts(&line.split_whitespace().map(String::from).collect::<Vec<_>>())
