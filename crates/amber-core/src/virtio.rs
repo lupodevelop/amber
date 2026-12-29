@@ -643,14 +643,19 @@ impl VirtioDevice for BlkDevice {
             Self::T_OUT if self.writable => {
                 rate(&mut self.limit, false);
                 let mut offset = sector.wrapping_mul(SECTOR);
-                let mut ok = true;
+                let total: u64 = data.iter().filter(|b| !b.writable).map(|b| b.len as u64).sum();
+                // A write past the end would grow the host file.
+                let mut ok = sector
+                    .checked_mul(SECTOR)
+                    .and_then(|start| start.checked_add(total))
+                    .is_some_and(|end| end <= self.capacity_sectors * SECTOR);
                 for b in data.iter().filter(|b| !b.writable) {
-                    let mut d = vec![0u8; b.len as usize];
-                    ram.read(b.addr, &mut d);
-                    if self.disk.write_all_at(&d, offset).is_err() {
-                        ok = false;
+                    if !ok {
                         break;
                     }
+                    let mut d = vec![0u8; b.len as usize];
+                    ram.read(b.addr, &mut d);
+                    ok = self.disk.write_all_at(&d, offset).is_ok();
                     offset = offset.wrapping_add(b.len as u64);
                 }
                 if ok { Self::S_OK } else { Self::S_IOERR }
@@ -1315,6 +1320,32 @@ mod tests {
         let flush = |d: BlkDevice| d.device_features(0) & BlkDevice::F_FLUSH != 0;
         assert!(flush(BlkDevice::open_writable(&path).unwrap()));
         assert!(!flush(BlkDevice::open(&path).unwrap()));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn blk_write_past_the_end_is_refused() {
+        let path = tmp("blk-end.img");
+        std::fs::write(&path, vec![0u8; 1024]).unwrap();
+        let mut blk = BlkDevice::open_writable(&path).unwrap();
+        let m = ram();
+        let r = m.ram();
+        let bufs = [
+            Buf { addr: DATA, len: 16, writable: false },
+            Buf { addr: DATA + 16, len: 512, writable: false },
+            Buf { addr: DATA + 16 + 512, len: 1, writable: true },
+        ];
+        let mut write = |sector: u64| {
+            r.write_u32(DATA, BlkDevice::T_OUT);
+            r.write(DATA + 8, &sector.to_le_bytes());
+            blk.handle(0, &r, &bufs);
+            r.read_u32(DATA + 16 + 512) as u8
+        };
+        assert_eq!(write(1), BlkDevice::S_OK, "last sector");
+        for sector in [2, 1 << 30, u64::MAX / SECTOR + 1, u64::MAX] {
+            assert_eq!(write(sector), BlkDevice::S_IOERR, "sector {sector}");
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 1024, "the file did not grow");
         std::fs::remove_file(&path).ok();
     }
 

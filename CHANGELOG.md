@@ -30,6 +30,7 @@
 - A data disk in use by a VM can no longer be attached to another one, unless both
   attach it with `:ro`. Sharing it corrupted the filesystem.
 - `fsync` on a data disk now reaches the host's storage, so it takes longer.
+- A guest can no longer grow a data disk's file by writing past its end.
 - The install script checks the release's checksums.
 - Building needs Rust 1.101, and the package is now called `ambervm`.
 
