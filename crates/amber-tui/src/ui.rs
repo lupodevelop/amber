@@ -684,23 +684,24 @@ fn draw_templates(f: &mut Frame, area: Rect, app: &App) {
         .map(|t| {
             // Warm forks are what make a fork cheap, so show the pool as a gauge
             // against its target rather than a bare count.
-            let full = target > 0 && t.warm >= target;
-            let dots: String = (0..target.max(1))
-                .map(|i| if i < t.warm { '●' } else { '○' })
-                .collect();
+            let full = target > 0 && t.warm.is_some_and(|w| w >= target);
+            let dots: String = t.warm.map_or(String::new(), |warm| {
+                (0..target.max(1)).map(|i| if i < warm { '●' } else { '○' }).collect()
+            });
+            let count = t.warm.map_or(String::new(), |warm| format!("{warm}/{target}"));
             Row::new(vec![
                 Cell::from(t.name.as_str().fg(theme::AMBER).bold()),
                 Cell::from(t.image.as_str().fg(theme::TEXT)),
                 Cell::from(mib(t.ram_bytes).fg(theme::MUTED)),
                 Cell::from(t.vcpus.to_string().fg(theme::MUTED)),
                 Cell::from(dots.fg(if full { theme::GREEN } else { theme::YELLOW })),
-                Cell::from(format!("{}/{}", t.warm, target).fg(theme::MUTED)),
+                Cell::from(count.fg(theme::MUTED)),
             ])
         })
         .collect();
 
     let widths = [
-        Constraint::Length(16),
+        Constraint::Min(16),
         Constraint::Min(20),
         Constraint::Length(7),
         Constraint::Length(6),

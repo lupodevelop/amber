@@ -13,7 +13,7 @@ amber-tui
 | fleet | Machines, their memory and forwarded ports |
 | console | The selected machine's output, live; you can type into it |
 | metrics | Memory use of each machine over the last 20 minutes |
-| templates | Templates from `amber.toml` |
+| templates | Images named in `amber.toml`, and built templates with the copies ready for `fork` |
 
 | Key | Action |
 | --- | --- |
