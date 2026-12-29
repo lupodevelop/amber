@@ -24,10 +24,20 @@ else
 fi
 echo "amber: downloading prebuilt bundle ($asset) from $repo..." >&2
 tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
 curl -fSL --retry 3 "$url" -o "$tmp/$asset" >&2
+curl -fSL --retry 3 "${url%/*}/SHA256SUMS" -o "$tmp/SHA256SUMS" >&2
+want="$(grep " $asset\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)" || true
+[ -n "$want" ] || { echo "amber: $asset not listed in SHA256SUMS" >&2; exit 1; }
+if command -v sha256sum >/dev/null 2>&1; then
+  got="$(sha256sum "$tmp/$asset" | cut -d' ' -f1)"
+else
+  got="$(shasum -a 256 "$tmp/$asset" | cut -d' ' -f1)"
+fi
+[ "$got" = "$want" ] || { echo "amber: checksum mismatch (want $want, got $got)" >&2; exit 1; }
 tar -C "$tmp" -xzf "$tmp/$asset"
 [ -x "$tmp/amber/amber" ] || { echo "bad bundle: no amber binary" >&2; exit 1; }
-mkdir -p "$(dirname "$dest")"; rm -rf "$dest"; mv "$tmp/amber" "$dest"; rm -rf "$tmp"
+mkdir -p "$(dirname "$dest")"; rm -rf "$dest"; mv "$tmp/amber" "$dest"
 # macOS: clear the download quarantine so HVF runs the ad-hoc-signed binary.
 [ "$os" = macos ] && xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
 echo "$dest"
