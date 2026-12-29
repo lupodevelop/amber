@@ -17,6 +17,8 @@
 - Restored and forked VMs on macOS keep their SIMD registers. A computation in
   progress could give wrong results before.
 - Images are checked against their digests, and a layer without one is refused.
+- An image can no longer pass its layers off as those of another image in the cache.
+  Delete `~/.cache/amber/bases` if you ran images you do not trust.
 - An image can no longer change the mode of a host directory, and images with
   read-only directories work.
 - Guests can no longer reach private networks unless `AMBER_NET_ALLOW_PRIVATE=1`
