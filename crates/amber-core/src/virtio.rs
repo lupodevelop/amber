@@ -527,6 +527,9 @@ impl BlkDevice {
     const S_UNSUPP: u8 = 2;
     /// VIRTIO_BLK_F_RO (bit 5): tells the guest the device is read-only.
     const F_RO: u32 = 1 << 5;
+    /// VIRTIO_BLK_F_FLUSH (bit 9): without it the guest assumes a write is
+    /// durable once acknowledged, and never sends a flush.
+    const F_FLUSH: u32 = 1 << 9;
 
     /// Open a read-only backing image (the squashfs root).
     pub fn open(path: &Path) -> Result<Self> {
@@ -582,10 +585,10 @@ impl VirtioDevice for BlkDevice {
     }
 
     fn device_features(&self, sel: u32) -> u32 {
-        if sel == 0 && !self.writable {
-            Self::F_RO
-        } else {
-            0
+        match (sel, self.writable) {
+            (0, true) => Self::F_FLUSH,
+            (0, false) => Self::F_RO,
+            _ => 0,
         }
     }
 
@@ -1302,6 +1305,16 @@ mod tests {
         assert!(BlkDevice::open_writable(&path).is_err(), "writer next to readers");
         drop((reader, other));
         BlkDevice::open_writable(&path).expect("free again");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn blk_offers_flush_only_when_writable() {
+        let path = tmp("blk-flush.img");
+        std::fs::write(&path, vec![0u8; 512]).unwrap();
+        let flush = |d: BlkDevice| d.device_features(0) & BlkDevice::F_FLUSH != 0;
+        assert!(flush(BlkDevice::open_writable(&path).unwrap()));
+        assert!(!flush(BlkDevice::open(&path).unwrap()));
         std::fs::remove_file(&path).ok();
     }
 
