@@ -123,6 +123,8 @@ pub trait VirtioDevice: Send {
     fn wants_poll(&self) -> bool {
         false
     }
+    /// The guest has stopped: hand over what it sent and the host has not taken yet.
+    fn finish(&mut self) {}
     /// A rate-limit deficit incurred by the last `handle`, for the run loop to
     /// sleep off after it drops the shared virtio lock. Draining (`take`) semantics.
     fn take_throttle(&mut self) -> Option<std::time::Duration> {
@@ -300,6 +302,11 @@ impl VirtioMmio {
     /// [`VirtioDevice::wants_poll`]).
     pub fn wants_poll(&self) -> bool {
         self.dev.wants_poll()
+    }
+
+    /// See [`VirtioDevice::finish`].
+    pub fn finish(&mut self) {
+        self.dev.finish()
     }
 
     /// The virtio device-type id of the wrapped device (e.g. 1 = net).
