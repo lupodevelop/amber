@@ -227,8 +227,7 @@ impl Form {
         if image.is_empty() {
             return Err("an image is required".into());
         }
-        let argv: Vec<String> =
-            self.fields[1].split_whitespace().map(|s| s.to_string()).collect();
+        let argv = split_words(&self.fields[1]).ok_or("command: a quote is not closed")?;
 
         let num = |s: &str, what: &str| -> Result<Option<u64>, String> {
             let s = s.trim();
@@ -252,6 +251,35 @@ impl Form {
 
         Ok((image.to_string(), argv, RunOpts { vcpus, ram_mib, ports, no_net: !self.net }))
     }
+}
+
+/// Split a command line into arguments the way a shell does: quotes and backslashes
+/// group, nothing is expanded. None if a quote is left open.
+fn split_words(line: &str) -> Option<Vec<String>> {
+    let (mut words, mut word, mut quote) = (Vec::new(), None::<String>, None);
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, '\\') => word.get_or_insert_default().push(chars.next()?),
+            (Some('"'), '\\') => {
+                let next = chars.next()?;
+                let word = word.get_or_insert_default();
+                if !matches!(next, '"' | '\\' | '$' | '`') {
+                    word.push('\\');
+                }
+                word.push(next);
+            }
+            (None, c) if c.is_whitespace() => words.extend(word.take()),
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
 }
 
 /// An action held back for a yes/no. Only destructive ones get one.
@@ -693,6 +721,17 @@ mod tests {
             paused: false,
             ports: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_command_is_split_like_a_shell_does() {
+        let words = |s| split_words(s).unwrap();
+        assert_eq!(words("  ls   -l "), ["ls", "-l"]);
+        assert_eq!(words("sh -c 'echo \"a  b\"'"), ["sh", "-c", "echo \"a  b\""]);
+        assert_eq!(words(r#"x "a 'b' \" c"d '' \ e"#), ["x", "a 'b' \" cd", "", " e"]);
+        assert_eq!(words(r#"printf "a\n\"\\" 'b\n'"#), ["printf", r#"a\n"\"#, r"b\n"]);
+        assert!(words("  ").is_empty());
+        assert_eq!(split_words("sh -c 'oops"), None);
     }
 
     #[test]
