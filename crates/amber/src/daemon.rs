@@ -1683,8 +1683,20 @@ pub fn resume(id: &str) -> io::Result<()> {
 }
 
 pub fn shutdown() -> io::Result<()> {
-    match request(&Request::Shutdown) {
-        Ok(_) | Err(_) => Ok(()), // the daemon exits as it replies; a dropped conn is fine
+    match connect() {
+        Some(daemon) => shut_down(daemon),
+        None => Ok(()),
+    }
+}
+
+/// Ask the daemon to stop and wait until it has. It replies before it is done, and a
+/// command that reached it in between would be lost.
+fn shut_down(mut daemon: UnixStream) -> io::Result<()> {
+    proto::write_request(&mut daemon, &Request::Shutdown)?;
+    // Its end of the connection closes when it exits.
+    match io::copy(&mut daemon, &mut io::sink()) {
+        Err(e) if e.kind() != io::ErrorKind::ConnectionReset => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -1713,6 +1725,23 @@ mod tests {
             console: None,
             rss_history: Default::default(),
         }
+    }
+
+    #[test]
+    fn down_returns_only_once_the_daemon_is_gone() {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        let gone = Arc::new(AtomicBool::new(false));
+        let exited = gone.clone();
+        let t = std::thread::spawn(move || {
+            let (_, request) = read_frame(&mut daemon).unwrap().unwrap();
+            assert!(matches!(serde_json::from_slice(&request), Ok(Request::Shutdown)));
+            write_reply(&mut daemon, &Reply::Ok).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            exited.store(true, Ordering::SeqCst);
+        });
+        shut_down(client).unwrap();
+        assert!(gone.load(Ordering::SeqCst));
+        t.join().unwrap();
     }
 
     #[test]
