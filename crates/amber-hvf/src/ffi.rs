@@ -57,7 +57,7 @@ pub struct hv_vcpu_exit_t {
 pub type hv_vm_config_t = *mut c_void; // null is fine on arm64
 pub type hv_vcpu_config_t = *mut c_void; // null is fine
 
-extern "C" {
+unsafe extern "C" {
     pub fn hv_vm_create(config: hv_vm_config_t) -> hv_return_t;
     pub fn hv_vm_destroy() -> hv_return_t;
     pub fn hv_vm_map(addr: *mut c_void, ipa: hv_ipa_t, size: usize, flags: u64) -> hv_return_t;
@@ -129,7 +129,7 @@ type SetSimdFpReg = unsafe extern "C" fn(hv_vcpu_t, hv_simd_fp_reg_t) -> hv_retu
 /// # Safety
 /// `vcpu` must be a live vcpu owned by the calling thread.
 pub unsafe fn set_simd_fp_reg(vcpu: hv_vcpu_t, reg: hv_simd_fp_reg_t, value: [u8; 16]) -> hv_return_t {
-    call_with_vector(hv_vcpu_set_simd_fp_reg, vcpu, reg, value)
+    unsafe { call_with_vector(hv_vcpu_set_simd_fp_reg, vcpu, reg, value) }
 }
 
 /// Call `f(vcpu, reg, value)` with `value` in v0, where the C ABI passes the first
@@ -141,14 +141,16 @@ unsafe fn call_with_vector(
     value: [u8; 16],
 ) -> hv_return_t {
     let ret: u64;
-    core::arch::asm!(
-        "blr {f}",
-        f = in(reg) f,
-        inlateout("x0") vcpu => ret,
-        in("x1") reg as u64,
-        in("v0") core::mem::transmute::<[u8; 16], core::arch::aarch64::uint8x16_t>(value),
-        clobber_abi("C"),
-    );
+    unsafe {
+        core::arch::asm!(
+            "blr {f}",
+            f = in(reg) f,
+            inlateout("x0") vcpu => ret,
+            in("x1") reg as u64,
+            in("v0") core::mem::transmute::<[u8; 16], core::arch::aarch64::uint8x16_t>(value),
+            clobber_abi("C"),
+        );
+    }
     ret as hv_return_t
 }
 

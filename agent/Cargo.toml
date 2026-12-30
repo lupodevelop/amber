@@ -6,7 +6,7 @@
 [package]
 name = "amber-agent"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 
 [[bin]]
 name = "amber-agent"
