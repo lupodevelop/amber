@@ -44,14 +44,30 @@ gemini skills install https://github.com/lupodevelop/amber.git \
 Codex and Gemini may run commands in a sandbox of their own, where a virtual machine
 cannot start. Approve the helper when they ask to run it outside.
 
-From a checkout, for development: `claude --plugin-dir integrations/claude-plugin`.
-
 No build needed: the first sandbox run downloads a prebuilt amber (binary, resin
 kernel, agent, userland) for this platform into `~/.cache/amber/`, and later runs keep
 it up to date. Set `AMBER_RELEASE` to a tag to stay on one release. You need an
 **arm64 host** (Apple Silicon, or arm64 Linux with `/dev/kvm`). To use your own
 source build instead, set `AMBER_HOME` to a checkout; see the `amber-install`
 skill.
+
+### Coming from version 0.1.0
+
+That version was added to Claude Code from a checkout, as `./integrations`, and never
+updates amber. Replace it once; from then on amber stays up to date:
+
+```text
+/plugin marketplace remove amber
+/plugin marketplace add lupodevelop/amber
+/plugin install amber-sandbox@amber
+```
+
+It also left amber in `~/.cache/amber/macos-arm64` (`linux-arm64` on Linux), which can
+be deleted.
+
+### Development
+
+From a checkout: `claude --plugin-dir integrations/claude-plugin`.
 
 ## Use
 
