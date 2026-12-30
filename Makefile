@@ -67,6 +67,7 @@ release: build
 # Unit tests (cross-platform, no codesign needed).
 test:
 	cargo test
+	./scripts/plugin-test.sh
 
 # Clippy with warnings as errors (what CI gates on).
 lint:

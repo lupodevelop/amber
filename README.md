@@ -73,8 +73,8 @@ tar -C ./project -cf - . | amber exec ./box -- 'tar -xf - && ls'
 - [Networking](docs/networking.md) for port forwarding and what a guest can reach.
 - [Dashboard](docs/dashboard.md) for `amber-tui`, the live view of running machines.
 - [Architecture](docs/architecture.md) for how the pieces fit together.
-- [AI agents](integrations/agents/README.md) and the
-  [Claude Code plugin](integrations/claude-plugin/README.md) for sandboxing an assistant's commands.
+- [Plugin for Claude Code, Codex and Gemini CLI](integrations/claude-plugin/README.md), and
+  [rules for other AI agents](integrations/agents/README.md), for sandboxing an assistant's commands.
 
 ## Limits
 

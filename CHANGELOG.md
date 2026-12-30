@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The Claude Code plugin also installs in Codex and, as a skill, in Gemini CLI. It can be added
+  straight from GitHub with `lupodevelop/amber`.
+- The plugin updates amber when a new release comes out; it kept the first one it downloaded
+  forever. `~/.cache/amber/macos-arm64` or `linux-arm64`, left by older versions, can be deleted.
+- The plugin no longer hangs when the assistant leaves the command's input open.
+
 ## 0.3.1
 
 - The Claude plugin checks the release's checksums.

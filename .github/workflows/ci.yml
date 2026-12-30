@@ -21,6 +21,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: unit tests
         run: cargo test --workspace
+      - name: plugin scripts
+        run: ./scripts/plugin-test.sh
 
   # Scan the dependency tree for RUSTSEC advisories on every push/PR so a CVE in a
   # transitive crate (the ureq -> rustls -> ring TLS path) can't land unnoticed.
@@ -70,6 +72,8 @@ jobs:
         run: cargo clippy --workspace --exclude amber-hvf --all-targets -- -D warnings
       - name: unit tests
         run: cargo test --workspace --exclude amber-hvf
+      - name: plugin scripts
+        run: ./scripts/plugin-test.sh
       - name: build amber
         run: cargo build -p ambervm -p amber-tui
       - name: deny exec + writes (default policy)
