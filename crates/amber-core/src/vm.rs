@@ -50,7 +50,8 @@ pub struct VmConfig {
     pub mem_size: usize,
     /// Guest CPUs. Secondaries boot via PSCI CPU_ON, one host thread each.
     pub vcpus: usize,
-    pub kernel: Vec<u8>,
+    /// The arm64 kernel `Image` to boot.
+    pub kernel: PathBuf,
     pub initrd: Option<Vec<u8>>,
     pub cmdline: String,
     /// Host image file to back the guest's virtio-blk root device (e.g. a
@@ -88,7 +89,7 @@ impl Default for VmConfig {
         Self {
             mem_size: 512 * 1024 * 1024,
             vcpus: 1,
-            kernel: Vec::new(),
+            kernel: PathBuf::new(),
             initrd: None,
             // console=ttyAMA0 is the real tty (app output, interactive). `quiet`
             // suppresses the verbose boot dmesg, which otherwise streams to the

@@ -650,13 +650,6 @@ fn cmd_boot(args: &[String]) -> ExitCode {
         eprintln!("usage: amber boot <kernel-Image> [initramfs]");
         return ExitCode::FAILURE;
     }
-    let kernel = match std::fs::read(&args[2]) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("cannot read kernel {}: {e}", args[2]);
-            return ExitCode::FAILURE;
-        }
-    };
     let initrd = args.get(3).and_then(|p| std::fs::read(p).ok());
     let disk = args.get(4).map(std::path::PathBuf::from);
 
@@ -667,7 +660,7 @@ fn cmd_boot(args: &[String]) -> ExitCode {
         .unwrap_or(1usize)
         .clamp(1, 8);
     let cfg = VmConfig {
-        kernel,
+        kernel: (&args[2]).into(),
         initrd,
         disk,
         vcpus,
@@ -834,16 +827,9 @@ fn cmd_vm(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let kernel = match std::fs::read(asset(guest::KERNEL)) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("cannot read kernel {}: {e}", asset(guest::KERNEL).display());
-            return ExitCode::FAILURE;
-        }
-    };
 
     let mut cfg = VmConfig {
-        kernel,
+        kernel: asset(guest::KERNEL),
         initrd: Some(initrd),
         disk: Some(built.base.clone()),
         ..Default::default()
