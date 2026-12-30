@@ -130,7 +130,7 @@ pub fn write(
     // Raw guest RAM. SAFETY: the region is valid for `len` bytes and every vcpu is
     // stopped (the snapshot barrier), so no concurrent writes.
     let ram = unsafe { std::slice::from_raw_parts(mem.host_ptr(), mem.len()) };
-    std::fs::write(dir.join("mem.bin"), ram).map_err(snap_err)?;
+    write_sparse(&dir.join("mem.bin"), ram).map_err(snap_err)?;
     std::fs::write(dir.join("gic.bin"), gic).map_err(snap_err)?;
 
     let meta = Meta {
@@ -149,6 +149,21 @@ pub fn write(
         let name = if i == 0 { "cpu.json".to_string() } else { format!("cpu{i}.json") };
         std::fs::write(dir.join(name), serde_json::to_vec(cpu).map_err(snap_err)?)
             .map_err(snap_err)?;
+    }
+    Ok(())
+}
+
+/// Write `bytes` to a new file, leaving holes for the empty parts. Most of a guest's
+/// RAM is empty, and a hole reads back as zeros without taking disk space.
+fn write_sparse(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    const EMPTY: [u8; 16 << 10] = [0; 16 << 10];
+    let file = std::fs::File::create(path)?;
+    file.set_len(bytes.len() as u64)?;
+    for (i, chunk) in bytes.chunks(EMPTY.len()).enumerate() {
+        if chunk != &EMPTY[..chunk.len()] {
+            file.write_all_at(chunk, (i * EMPTY.len()) as u64)?;
+        }
     }
     Ok(())
 }
@@ -264,6 +279,30 @@ mod tests {
         // A present-but-corrupt dev.json must error, not silently default.
         assert!(read(&dir).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empty_memory_takes_no_disk_space() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tmpdir("sparse");
+        // An older, full snapshot in the same place must leave nothing behind.
+        std::fs::write(dir.join("mem.bin"), vec![0xffu8; 96 << 20]).unwrap();
+        // macOS fills gaps smaller than about 16 MB.
+        let (base, len) = (0x4000_0000, 64 << 20);
+        let mem = GuestMemory::new(base, len).unwrap();
+        let marks = [0, (5 << 20) + 123, len as u64 - 1];
+        for at in marks {
+            mem.write(base + at, &[7]).unwrap();
+        }
+        let cpu = [CpuSnapshot::default()];
+        write(&dir, &mem, &cpu, b"", None, &[], None, &DevState::default(), false, false).unwrap();
+
+        let file = std::fs::metadata(dir.join("mem.bin")).unwrap();
+        let back = std::fs::read(dir.join("mem.bin")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(back.len(), len);
+        assert!(back.iter().enumerate().all(|(i, b)| *b == if marks.contains(&(i as u64)) { 7 } else { 0 }));
+        assert!(file.blocks() * 512 < len as u64 / 4, "{} bytes on disk", file.blocks() * 512);
     }
 
     #[test]
