@@ -32,6 +32,15 @@ isn't possible or fails.
 The sandbox looks for a new release at most once a day and switches to it. Delete
 `~/.cache/amber/*.latest` to look right away.
 
+Version 0.1.0 of the plugin never updates amber. If the user added it from a checkout, as
+`./integrations`, tell them to replace it in Claude Code:
+
+```text
+/plugin marketplace remove amber
+/plugin marketplace add lupodevelop/amber
+/plugin install amber-sandbox@amber
+```
+
 - `AMBER_REPO=owner/repo`: pull from a fork's releases.
 - `AMBER_RELEASE=v0.3.1`: pin a specific release and turn updates off.
 
