@@ -104,13 +104,12 @@ pub fn build(reference: &str, cache_dir: &Path, refresh: bool) -> Result<Built> 
     let refs_path = cache_dir.join("refs.json");
 
     // Offline fast path: known id + present base, no network.
-    if !refresh {
-        if let Some(id) = ref_lookup(&refs_path, reference) {
-            if let Some(built) = load_built(&bases, &id) {
-                log::info!("image cache hit {} (offline)", short(&id));
-                return Ok(built);
-            }
-        }
+    if !refresh
+        && let Some(id) = ref_lookup(&refs_path, reference)
+        && let Some(built) = load_built(&bases, &id)
+    {
+        log::info!("image cache hit {} (offline)", short(&id));
+        return Ok(built);
     }
 
     // Resolve against the registry to learn the current content id.

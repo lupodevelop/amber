@@ -36,7 +36,7 @@ impl Policy {
 mod imp {
     use super::Policy;
 
-    extern "C" {
+    unsafe extern "C" {
         fn sandbox_init(
             profile: *const libc::c_char,
             flags: u64,

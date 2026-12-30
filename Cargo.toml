@@ -1,9 +1,9 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/amber-core", "crates/amber-hvf", "crates/amber-kvm", "crates/amber-image", "crates/amber-net", "crates/amber-proto", "crates/amber-tui", "crates/amber"]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
 repository = "https://github.com/lupodevelop/amber"

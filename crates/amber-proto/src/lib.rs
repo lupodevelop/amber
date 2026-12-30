@@ -407,3 +407,28 @@ mod tests {
         assert_eq!(cap(0), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Whatever arrives and wherever the stream ends, a frame is read as it was sent
+    /// or not at all.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn a_frame_is_read_whole_or_not_at_all() {
+        let bytes: [u8; 8] = kani::any();
+        let end: usize = kani::any_where(|n| *n <= bytes.len());
+        let sent = &bytes[..end];
+        match read_frame(&mut &*sent) {
+            Ok(Some((tag, payload))) => {
+                let len = u32::from_le_bytes([sent[1], sent[2], sent[3], sent[4]]) as usize;
+                assert!(tag == sent[0] && payload.len() == len);
+                assert!(payload == sent[5..5 + len]);
+            }
+            Ok(None) => assert!(end == 0),
+            Err(_) => assert!(end > 0),
+        }
+        kani::cover!(end == 8 && sent[1] == 3);
+    }
+}

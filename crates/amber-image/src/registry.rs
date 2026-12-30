@@ -288,11 +288,11 @@ fn pick_arm64(index: &serde_json::Value) -> Result<String> {
         let plat = &m["platform"];
         let arch = plat["architecture"].as_str().unwrap_or("");
         let os = plat["os"].as_str().unwrap_or("");
-        if arch == "arm64" && os == "linux" {
-            if let Some(d) = m["digest"].as_str() {
-                sha256_hex(d)?;
-                return Ok(d.to_string());
-            }
+        if arch == "arm64" && os == "linux"
+            && let Some(d) = m["digest"].as_str()
+        {
+            sha256_hex(d)?;
+            return Ok(d.to_string());
         }
     }
     Err(Error::Registry("no arm64/linux image in index".into()))

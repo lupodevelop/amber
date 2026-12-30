@@ -161,11 +161,11 @@ impl Console {
             KeyCode::Left => b"\x1b[D".to_vec(),
             _ => return,
         };
-        if let Some(k) = &mut self.keys {
-            if let Err(e) = client::send_keys(k, &bytes) {
-                self.error = Some(e.to_string());
-                self.typing = false;
-            }
+        if let Some(k) = &mut self.keys
+            && let Err(e) = client::send_keys(k, &bytes)
+        {
+            self.error = Some(e.to_string());
+            self.typing = false;
         }
     }
 
@@ -237,10 +237,10 @@ impl Form {
             s.parse::<u64>().map(Some).map_err(|_| format!("{what}: {s:?} is not a number"))
         };
         let vcpus = num(&self.fields[2], "vcpus")?.map(|v| v as u32);
-        if let Some(v) = vcpus {
-            if !(1..=8).contains(&v) {
-                return Err("vcpus: 1-8".into());
-            }
+        if let Some(v) = vcpus
+            && !(1..=8).contains(&v)
+        {
+            return Err("vcpus: 1-8".into());
         }
         let ram_mib = num(&self.fields[3], "ram")?;
 
@@ -417,10 +417,10 @@ impl App {
         if (target - self.gauge).abs() < 0.001 {
             self.gauge = target;
         }
-        if let Some(t) = &self.toast {
-            if self.frame.saturating_sub(t.born) > TOAST_LIFE {
-                self.toast = None;
-            }
+        if let Some(t) = &self.toast
+            && self.frame.saturating_sub(t.born) > TOAST_LIFE
+        {
+            self.toast = None;
         }
     }
 
@@ -461,10 +461,10 @@ enum Msg {
 /// Poll the daemon off the UI thread so a slow reply never stalls rendering.
 fn poller(tx: mpsc::Sender<Msg>) {
     // The daemon has been sampling since it started; take what it has first.
-    if let Ok(Reply::History { series, .. }) = client::request(&Request::History) {
-        if tx.send(Msg::Backlog(series)).is_err() {
-            return;
-        }
+    if let Ok(Reply::History { series, .. }) = client::request(&Request::History)
+        && tx.send(Msg::Backlog(series)).is_err()
+    {
+        return;
     }
     loop {
         let msg = match (client::request(&Request::List), client::request(&Request::Budget)) {
@@ -481,10 +481,9 @@ fn poller(tx: mpsc::Sender<Msg>) {
         // the same tick rather than getting a poller of their own.
         if let Ok(Reply::Templates { templates, pool_target }) =
             client::request(&Request::Templates)
+            && tx.send(Msg::Templates(templates, pool_target)).is_err()
         {
-            if tx.send(Msg::Templates(templates, pool_target)).is_err() {
-                return;
-            }
+            return;
         }
         std::thread::sleep(POLL);
     }
@@ -571,128 +570,128 @@ fn main() -> std::io::Result<()> {
             break Err(e);
         }
 
-        if event::poll(TICK)? {
-            if let Event::Key(k) = event::read()? {
-                if k.kind != KeyEventKind::Press {
-                    continue;
-                }
-                // Help swallows keys: any key closes it, nothing else fires.
-                if app.help {
-                    app.help = false;
-                    continue;
-                }
-                // So does the form, or typing "q" in an image name would quit.
-                if let Some(form) = &mut app.form {
-                    let last = FIELDS.len(); // the net toggle sits after the text fields
-                    match k.code {
-                        KeyCode::Esc => app.form = None,
-                        KeyCode::Enter => launch(&mut app),
-                        KeyCode::Tab | KeyCode::Down => {
-                            form.cursor = (form.cursor + 1) % (last + 1)
-                        }
-                        KeyCode::BackTab | KeyCode::Up => {
-                            form.cursor = (form.cursor + last) % (last + 1)
-                        }
-                        KeyCode::Char(' ') if form.cursor == last => form.net = !form.net,
-                        KeyCode::Backspace => {
-                            if let Some(f) = form.fields.get_mut(form.cursor) {
-                                f.pop();
-                            }
-                        }
-                        KeyCode::Char(c) => {
-                            if let Some(f) = form.fields.get_mut(form.cursor) {
-                                f.push(c);
-                            }
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                // While typing, every key belongs to the guest — esc gives it back.
-                if let Some(c) = &mut app.console {
-                    if c.typing {
-                        if k.code == KeyCode::Esc {
-                            c.typing = false;
-                        } else {
-                            c.key(k.code, k.modifiers);
-                        }
-                        continue;
-                    }
-                }
-                // A pending confirmation takes the keyboard: y does it, anything
-                // else does not.
-                if let Some(c) = app.confirm.take() {
-                    if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                        act(&mut app, c.request, c.what);
-                    } else {
-                        app.toast(format!("{} cancelled", c.what), false);
-                    }
-                    continue;
-                }
-                let id = app.current().map(|v| v.id.clone());
+        if event::poll(TICK)?
+            && let Event::Key(k) = event::read()?
+        {
+            if k.kind != KeyEventKind::Press {
+                continue;
+            }
+            // Help swallows keys: any key closes it, nothing else fires.
+            if app.help {
+                app.help = false;
+                continue;
+            }
+            // So does the form, or typing "q" in an image name would quit.
+            if let Some(form) = &mut app.form {
+                let last = FIELDS.len(); // the net toggle sits after the text fields
                 match k.code {
-                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        break Ok(())
+                    KeyCode::Esc => app.form = None,
+                    KeyCode::Enter => launch(&mut app),
+                    KeyCode::Tab | KeyCode::Down => {
+                        form.cursor = (form.cursor + 1) % (last + 1)
                     }
-                    KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
-                    KeyCode::Char('?') => app.help = true,
-                    KeyCode::Char('n') => app.form = Some(Form::new()),
-                    KeyCode::Tab => app.tab = app.tab.next(),
-                    KeyCode::Char('i') if app.tab == Tab::Console => {
-                        if let Some(c) = &mut app.console {
-                            c.typing = c.keys.is_some();
-                            c.scroll_by(-(SCROLLBACK as isize)); // typing means watching the live end
+                    KeyCode::BackTab | KeyCode::Up => {
+                        form.cursor = (form.cursor + last) % (last + 1)
+                    }
+                    KeyCode::Char(' ') if form.cursor == last => form.net = !form.net,
+                    KeyCode::Backspace => {
+                        if let Some(f) = form.fields.get_mut(form.cursor) {
+                            f.pop();
                         }
                     }
-                    KeyCode::PageUp | KeyCode::PageDown if app.tab == Tab::Console => {
-                        if let Some(t) = &mut app.console {
-                            let page = 10;
-                            t.scroll_by(if k.code == KeyCode::PageUp { page } else { -page });
-                        }
-                    }
-                    KeyCode::Char('f') if app.tab == Tab::Console => {
-                        if let Some(t) = &mut app.console {
-                            t.scroll_by(-(SCROLLBACK as isize)); // follow the live screen again
-                        }
-                    }
-                    KeyCode::Char('j') | KeyCode::Down => app.step(1),
-                    KeyCode::Char('k') | KeyCode::Up => app.step(-1),
-                    KeyCode::Char('g') | KeyCode::Home => app.selected = 0,
-                    KeyCode::Char('G') | KeyCode::End => {
-                        app.selected = app.vms.len().saturating_sub(1)
-                    }
-                    KeyCode::Char('p') => {
-                        // One key toggles: the VM's own state decides the direction,
-                        // so the UI never carries a mode of its own to get out of sync.
-                        if let (Some(id), Some(paused)) = (id, app.current().map(|v| v.paused)) {
-                            let (req, what) = if paused {
-                                (Request::Resume { id }, "resume")
-                            } else {
-                                (Request::Pause { id }, "pause")
-                            };
-                            act(&mut app, req, what);
-                        }
-                    }
-                    KeyCode::Char('x') => {
-                        // Killing a VM cannot be undone, so it asks first.
-                        if let Some(id) = id {
-                            app.confirm = Some(Confirm {
-                                question: format!("kill {id}? its state is lost"),
-                                request: Request::Kill { id },
-                                what: "kill",
-                            });
-                        }
-                    }
-                    KeyCode::Char('b') => {
-                        // Reclaim half of what the VM currently holds — a visible
-                        // effect without a prompt to type a number into.
-                        if let (Some(id), Some(rss)) = (id, app.current().map(|v| v.rss_bytes)) {
-                            let mib = (rss / (1024 * 1024) / 2).max(16);
-                            act(&mut app, Request::Balloon { id, mib }, "balloon");
+                    KeyCode::Char(c) => {
+                        if let Some(f) = form.fields.get_mut(form.cursor) {
+                            f.push(c);
                         }
                     }
                     _ => {}
                 }
+                continue;
+            }
+            // While typing, every key belongs to the guest — esc gives it back.
+            if let Some(c) = &mut app.console
+                && c.typing
+            {
+                if k.code == KeyCode::Esc {
+                    c.typing = false;
+                } else {
+                    c.key(k.code, k.modifiers);
+                }
+                continue;
+            }
+            // A pending confirmation takes the keyboard: y does it, anything
+            // else does not.
+            if let Some(c) = app.confirm.take() {
+                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    act(&mut app, c.request, c.what);
+                } else {
+                    app.toast(format!("{} cancelled", c.what), false);
+                }
+                continue;
+            }
+            let id = app.current().map(|v| v.id.clone());
+            match k.code {
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break Ok(())
+                }
+                KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
+                KeyCode::Char('?') => app.help = true,
+                KeyCode::Char('n') => app.form = Some(Form::new()),
+                KeyCode::Tab => app.tab = app.tab.next(),
+                KeyCode::Char('i') if app.tab == Tab::Console => {
+                    if let Some(c) = &mut app.console {
+                        c.typing = c.keys.is_some();
+                        c.scroll_by(-(SCROLLBACK as isize)); // typing means watching the live end
+                    }
+                }
+                KeyCode::PageUp | KeyCode::PageDown if app.tab == Tab::Console => {
+                    if let Some(t) = &mut app.console {
+                        let page = 10;
+                        t.scroll_by(if k.code == KeyCode::PageUp { page } else { -page });
+                    }
+                }
+                KeyCode::Char('f') if app.tab == Tab::Console => {
+                    if let Some(t) = &mut app.console {
+                        t.scroll_by(-(SCROLLBACK as isize)); // follow the live screen again
+                    }
+                }
+                KeyCode::Char('j') | KeyCode::Down => app.step(1),
+                KeyCode::Char('k') | KeyCode::Up => app.step(-1),
+                KeyCode::Char('g') | KeyCode::Home => app.selected = 0,
+                KeyCode::Char('G') | KeyCode::End => {
+                    app.selected = app.vms.len().saturating_sub(1)
+                }
+                KeyCode::Char('p') => {
+                    // One key toggles: the VM's own state decides the direction,
+                    // so the UI never carries a mode of its own to get out of sync.
+                    if let (Some(id), Some(paused)) = (id, app.current().map(|v| v.paused)) {
+                        let (req, what) = if paused {
+                            (Request::Resume { id }, "resume")
+                        } else {
+                            (Request::Pause { id }, "pause")
+                        };
+                        act(&mut app, req, what);
+                    }
+                }
+                KeyCode::Char('x') => {
+                    // Killing a VM cannot be undone, so it asks first.
+                    if let Some(id) = id {
+                        app.confirm = Some(Confirm {
+                            question: format!("kill {id}? its state is lost"),
+                            request: Request::Kill { id },
+                            what: "kill",
+                        });
+                    }
+                }
+                KeyCode::Char('b') => {
+                    // Reclaim half of what the VM currently holds — a visible
+                    // effect without a prompt to type a number into.
+                    if let (Some(id), Some(rss)) = (id, app.current().map(|v| v.rss_bytes)) {
+                        let mib = (rss / (1024 * 1024) / 2).max(16);
+                        act(&mut app, Request::Balloon { id, mib }, "balloon");
+                    }
+                }
+                _ => {}
             }
         }
 

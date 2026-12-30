@@ -26,7 +26,10 @@ impl TokenBucket {
     /// A bucket from an env knob like `AMBER_DISK_BPS=50M` (bytes/second,
     /// optional K/M/G suffix). None if unset or unparseable (= unlimited).
     pub fn from_env(var: &str) -> Option<Self> {
-        let v = std::env::var(var).ok()?;
+        Self::parse(&std::env::var(var).ok()?)
+    }
+
+    fn parse(v: &str) -> Option<Self> {
         let v = v.trim();
         let (num, mult) = match v.as_bytes().last()? {
             b'K' | b'k' => (&v[..v.len() - 1], 1u64 << 10),
@@ -113,17 +116,13 @@ mod tests {
     }
 
     #[test]
-    fn env_parsing() {
-        std::env::set_var("TB_TEST_A", "50M");
-        std::env::set_var("TB_TEST_B", "512k");
-        std::env::set_var("TB_TEST_C", "1048576");
-        std::env::set_var("TB_TEST_D", "nope");
-        std::env::set_var("TB_TEST_E", "0");
-        assert!(TokenBucket::from_env("TB_TEST_A").is_some());
-        assert!(TokenBucket::from_env("TB_TEST_B").is_some());
-        assert!(TokenBucket::from_env("TB_TEST_C").is_some());
-        assert!(TokenBucket::from_env("TB_TEST_D").is_none());
-        assert!(TokenBucket::from_env("TB_TEST_E").is_none()); // 0 = nonsense, not "block forever"
-        assert!(TokenBucket::from_env("TB_TEST_MISSING").is_none());
+    fn rates_are_parsed() {
+        for (text, rate) in [("50M", 50 << 20), ("512k", 512 << 10), ("1048576", 1 << 20)] {
+            assert_eq!(TokenBucket::parse(text).unwrap().rate, rate as f64, "{text}");
+        }
+        for text in ["nope", "", "0"] {
+            assert!(TokenBucket::parse(text).is_none(), "{text}"); // 0 would block forever
+        }
+        assert!(TokenBucket::from_env("AMBER_TEST_UNSET").is_none());
     }
 }

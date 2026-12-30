@@ -52,7 +52,7 @@ jobs:
           echo "retry = 5" >> ~/.curlrc
           cargo kani setup
       - name: check proofs
-        run: cargo kani -p amber-core -p amber-hvf -j --output-format terse
+        run: cargo kani -p amber-core -p amber-hvf -p amber-proto -j --output-format terse
 
   # Everything but the HVF backend, on arm64 Linux. The sandbox (seccomp + Landlock)
   # is the host-protection barrier and is untestable on macOS: the in-process probe

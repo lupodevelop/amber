@@ -185,7 +185,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         for (k, v) in opts.env() {
-            std::env::set_var(k, v);
+            set_env(k, v);
         }
         let mut vm_args = vec!["amber".into(), "__vm".into(), target.clone()];
         if !argv.is_empty() {
@@ -723,6 +723,12 @@ fn cmd_pull(args: &[String]) -> ExitCode {
     }
 }
 
+/// Set an option for the VM that this process is about to run.
+fn set_env(key: &str, value: impl AsRef<std::ffi::OsStr>) {
+    // SAFETY: called while the arguments are read, before any thread is started.
+    unsafe { std::env::set_var(key, value) }
+}
+
 /// Run one VM in-process: pull and flatten the image, pack a squashfs base,
 /// generate a bootstrap initramfs that mounts it under a tmpfs overlay and execs
 /// the command, then boot. Cold boot, run once, tear down. This is the worker
@@ -757,7 +763,7 @@ fn cmd_vm(args: &[String]) -> ExitCode {
                 {
                     if std::env::var_os(var).is_none() {
                         if let Some(b) = cap.as_deref().and_then(manifest::parse_size) {
-                            std::env::set_var(var, b.to_string());
+                            set_env(var, b.to_string());
                         } else if cap.is_some() {
                             eprintln!("warning: bad {var} value for template '{target}', ignoring");
                         }
@@ -979,19 +985,19 @@ fn cmd_template(args: &[String]) -> ExitCode {
     };
     // The template must restore on the software GIC (timer survives there), and we
     // snapshot once the agent has booted and announced readiness.
-    std::env::set_var("AMBER_GIC", "sw");
+    set_env("AMBER_GIC", "sw");
     // Templates carry net + vsock so forked/exec'd sandboxes have internet and the
     // exec control channel. The fork's restore provides fresh backends. The base
     // here is a throwaway: the agent is snapshotted before it dials, so nothing
     // connects during template creation. AMBER_NET=none builds one with no network
     // device, and its forks have none either.
     if std::env::var_os("AMBER_NET").is_none() {
-        std::env::set_var("AMBER_NET", "smoltcp");
+        set_env("AMBER_NET", "smoltcp");
     }
-    std::env::set_var("AMBER_VSOCK", format!("/tmp/amber-tmpl-vsock-{}", std::process::id()));
-    std::env::set_var("AMBER_SNAPSHOT", dir);
-    std::env::set_var("AMBER_SNAPSHOT_MARKER", "__AMBER_READY__");
-    std::env::set_var("AMBER_SNAPSHOT_AFTER_MS", "30000");
+    set_env("AMBER_VSOCK", format!("/tmp/amber-tmpl-vsock-{}", std::process::id()));
+    set_env("AMBER_SNAPSHOT", dir);
+    set_env("AMBER_SNAPSHOT_MARKER", "__AMBER_READY__");
+    set_env("AMBER_SNAPSHOT_AFTER_MS", "30000");
     let vm_args = vec![
         "amber".into(),
         "__vm".into(),
@@ -1113,10 +1119,10 @@ fn asset(rel: &str) -> std::path::PathBuf {
         // Resolve a PATH symlink (e.g. ~/.local/bin/amber) to the real binary so
         // `assets/` beside it (in the install dir) is found.
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-        if let Some(dir) = exe.parent() {
-            if has_assets(dir) {
-                return dir.join(rel);
-            }
+        if let Some(dir) = exe.parent()
+            && has_assets(dir)
+        {
+            return dir.join(rel);
         }
     }
     std::path::PathBuf::from(rel)
