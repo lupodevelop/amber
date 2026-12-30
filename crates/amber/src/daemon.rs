@@ -631,14 +631,14 @@ fn handle_fork(
         relay_interactive(stream, cout, cin, kill)
     } else {
         // Detached: drain the guest console to the log so `amber logs` shows it.
-        if let Some(mut out) = cout {
-            if let Ok(mut log) =
+        if let Some(mut out) = cout
+            && let Ok(mut log) =
                 std::fs::OpenOptions::new().append(true).open(logs_dir().join(format!("{id}.log")))
-            {
-                thread::spawn(move || {
-                    let _ = io::copy(&mut out, &mut log);
-                });
-            }
+
+        {
+            thread::spawn(move || {
+                let _ = io::copy(&mut out, &mut log);
+            });
         }
         let vsock = reg.locked().get(&id).and_then(|e| e.vsock.clone());
         write_reply(&mut stream, &Reply::Started { id, vsock })
@@ -858,10 +858,10 @@ fn relay_interactive(
     // The guest closing stdout means it exited; a write failure means the client
     // left. Either way, stop.
     let _ = h_out.join();
-    if client_gone.load(Ordering::Relaxed) {
-        if let Some(k) = &kill {
-            k.store(true, Ordering::Relaxed); // the supervisor reaps the orphan
-        }
+    if client_gone.load(Ordering::Relaxed)
+        && let Some(k) = &kill
+    {
+        k.store(true, Ordering::Relaxed); // the supervisor reaps the orphan
     }
     let _ = write_reply(&mut stream, &Reply::Exit { code: 0 });
     let _ = stream.shutdown(std::net::Shutdown::Both); // unblock the stdin reader

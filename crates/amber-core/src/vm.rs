@@ -370,13 +370,13 @@ impl Vm {
             // The GIC blob format is per-kind (the software GICv2 and the in-kernel
             // vGICv3 are incompatible), so refuse a snapshot taken under a different
             // backend rather than feeding garbage to restore_gic.
-            if let (Some(want), Some(have)) = (&loaded.meta.gic_kind, hv.gic_info()) {
-                if want != have.kind.as_str() {
-                    return Err(crate::Error::Snapshot(format!(
-                        "snapshot GIC is {want} but this backend is {}; restore with the matching AMBER_GIC",
-                        have.kind.as_str()
-                    )));
-                }
+            if let (Some(want), Some(have)) = (&loaded.meta.gic_kind, hv.gic_info())
+                && want != have.kind.as_str()
+            {
+                return Err(crate::Error::Snapshot(format!(
+                    "snapshot GIC is {want} but this backend is {}; restore with the matching AMBER_GIC",
+                    have.kind.as_str()
+                )));
             }
             hv.restore_gic(&loaded.gic)?;
             vcpu.restore(&loaded.cpu)?;
@@ -446,17 +446,17 @@ impl Vm {
         // for a one-byte "go" before the guest runs. A fork is then just this
         // handshake, not a spawn. (The same control fd carries balloon targets
         // afterward, read by the control thread below — the go byte comes first.)
-        if paused {
-            if let Some(fd) = control_fd {
-                let ready = [1u8];
-                unsafe { libc::write(fd, ready.as_ptr() as *const libc::c_void, 1) };
-                let mut go = [0u8; 1];
-                loop {
-                    let n = unsafe { libc::read(fd, go.as_mut_ptr() as *mut libc::c_void, 1) };
-                    // 1 = released; 0 = daemon gone (proceed); -1 = retry on EINTR.
-                    if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                        break;
-                    }
+        if paused
+            && let Some(fd) = control_fd
+        {
+            let ready = [1u8];
+            unsafe { libc::write(fd, ready.as_ptr() as *const libc::c_void, 1) };
+            let mut go = [0u8; 1];
+            loop {
+                let n = unsafe { libc::read(fd, go.as_mut_ptr() as *mut libc::c_void, 1) };
+                // 1 = released; 0 = daemon gone (proceed); -1 = retry on EINTR.
+                if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break;
                 }
             }
         }
@@ -465,10 +465,10 @@ impl Vm {
 
         // Arm the console snapshot trigger (if the request carries a marker) so the
         // loop captures the instant the guest prints it.
-        if let Some(req) = snapshot.as_ref() {
-            if let Some(m) = &req.marker {
-                pl011.arm_marker(m.clone());
-            }
+        if let Some(req) = snapshot.as_ref()
+            && let Some(m) = &req.marker
+        {
+            pl011.arm_marker(m.clone());
         }
 
         // Shared device model: secondary vcpus take MMIO exits on their own

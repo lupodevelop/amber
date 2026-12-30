@@ -1119,10 +1119,10 @@ fn asset(rel: &str) -> std::path::PathBuf {
         // Resolve a PATH symlink (e.g. ~/.local/bin/amber) to the real binary so
         // `assets/` beside it (in the install dir) is found.
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-        if let Some(dir) = exe.parent() {
-            if has_assets(dir) {
-                return dir.join(rel);
-            }
+        if let Some(dir) = exe.parent()
+            && has_assets(dir)
+        {
+            return dir.join(rel);
         }
     }
     std::path::PathBuf::from(rel)

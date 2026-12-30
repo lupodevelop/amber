@@ -172,11 +172,11 @@ impl VirtioDevice for NetDevice {
         };
         // Receive cap: never sleep on the rx pump (it runs on the vcpu loop) —
         // stash the frame and deliver once the bucket refills.
-        if let Some(l) = &mut self.rx_limit {
-            if !l.try_take(frame.len() as u64) {
-                self.pending_rx = Some(frame);
-                return None;
-            }
+        if let Some(l) = &mut self.rx_limit
+            && !l.try_take(frame.len() as u64)
+        {
+            self.pending_rx = Some(frame);
+            return None;
         }
         // Prepend a zeroed modern header with num_buffers = 1 (LE u16 at byte 10).
         let mut out = vec![0u8; VIRTIO_NET_HDR_LEN];

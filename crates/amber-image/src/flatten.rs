@@ -183,24 +183,24 @@ fn extract<R: io::Read>(
         }
         EntryType::Link => {
             // Hard link: target is relative to the rootfs root (out's ancestor).
-            if let Some(target) = entry.link_name()? {
-                if let Some(link_root) = rootfs_root(out, entry.path()?.as_ref()) {
-                    let src = link_root.join(sanitize(&target).unwrap_or_default());
-                    // hard_link/copy follow symlinks in `src`'s path components, so
-                    // a hardlink through an in-image symlink could pull in a host
-                    // file. Require the resolved source to stay inside the rootfs.
-                    if !within_root(root, &src) {
-                        log::debug!("skip hardlink {} (source escapes rootfs)", out.display());
-                        return Ok(0);
-                    }
-                    if let Some(parent) = out.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    remove_any(out)?;
-                    // Fall back to a copy if the link cannot be made.
-                    if fs::hard_link(&src, out).is_err() {
-                        let _ = fs::copy(&src, out);
-                    }
+            if let Some(target) = entry.link_name()?
+                && let Some(link_root) = rootfs_root(out, entry.path()?.as_ref())
+            {
+                let src = link_root.join(sanitize(&target).unwrap_or_default());
+                // hard_link/copy follow symlinks in `src`'s path components, so
+                // a hardlink through an in-image symlink could pull in a host
+                // file. Require the resolved source to stay inside the rootfs.
+                if !within_root(root, &src) {
+                    log::debug!("skip hardlink {} (source escapes rootfs)", out.display());
+                    return Ok(0);
+                }
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                remove_any(out)?;
+                // Fall back to a copy if the link cannot be made.
+                if fs::hard_link(&src, out).is_err() {
+                    let _ = fs::copy(&src, out);
                 }
             }
         }
