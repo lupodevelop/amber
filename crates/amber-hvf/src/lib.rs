@@ -68,6 +68,19 @@ pub struct HvfVm {
     shared: Arc<VmShared>,
 }
 
+/// What the guest may do with its RAM.
+const RAM: u64 = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+
+/// Empty guest pages for the host and the guest: a mapping made by `hv_vm_map` keeps
+/// pointing to the old pages when the host replaces them.
+fn empty_pages(host: *mut u8, ipa: u64, len: usize) -> std::io::Result<()> {
+    amber_core::memory::empty_pages(host, len)?;
+    match unsafe { hv_vm_unmap(ipa, len) | hv_vm_map(host.cast(), ipa, len, RAM) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::other("cannot map the new pages into the guest")),
+    }
+}
+
 impl Hypervisor for HvfVm {
     type Vcpu = HvfVcpu;
 
@@ -75,16 +88,9 @@ impl Hypervisor for HvfVm {
         let vcpus = vcpus.max(1);
         unsafe {
             check(hv_vm_create(std::ptr::null_mut()), "hv_vm_create")?;
-            check(
-                hv_vm_map(
-                    mem.host_ptr() as *mut _,
-                    mem.base(),
-                    mem.len(),
-                    HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
-                ),
-                "hv_vm_map",
-            )?;
+            check(hv_vm_map(mem.host_ptr().cast(), mem.base(), mem.len(), RAM), "hv_vm_map")?;
         }
+        mem.on_empty_pages(empty_pages);
         let shared = Arc::new(VmShared {
             cpu_on: (
                 Mutex::new((0..vcpus).map(|_| CpuOn::Off).collect()),
@@ -865,5 +871,46 @@ mod tests {
         vcpu.restore(&cpu).unwrap();
 
         assert_eq!(vcpu.capture().unwrap().fp, cpu.fp);
+    }
+
+    /// Memory of this process, in bytes, as macOS charges it.
+    fn footprint() -> u64 {
+        let mut r: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+        let info = (&mut r as *mut libc::rusage_info_v0).cast();
+        assert_eq!(unsafe { libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V0, info) }, 0);
+        r.ri_phys_footprint
+    }
+
+    #[test]
+    #[ignore = "needs Hypervisor.framework and a test binary signed with its entitlement"]
+    fn discarded_snapshot_memory_is_freed_and_stays_shared_with_the_guest() {
+        const LEN: usize = 64 << 20;
+        let path = std::env::temp_dir().join(format!("amber-discard-{}", std::process::id()));
+        std::fs::write(&path, vec![1u8; LEN]).unwrap();
+        let base = amber_core::layout::RAM_BASE;
+        let mem = GuestMemory::from_snapshot_cow(base, &path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let vm = HvfVm::create(&mem, 1).unwrap();
+        let ram = mem.ram();
+        // str x0, [x1]; ldr x2, [x1, #8]; ldr x4, [x3]
+        for (i, op) in [0xf900_0020u32, 0xf940_0422, 0xf940_0064].into_iter().enumerate() {
+            ram.write_u32(base + 4 * i as u64, op);
+        }
+        let start = base + (1 << 20);
+        ram.write(start, &vec![7; LEN - (1 << 20)]);
+        let full = footprint();
+
+        ram.discard(start, base + LEN as u64);
+
+        assert!(full - footprint() > 60 << 20, "{full} -> {}", footprint());
+        assert_eq!(ram.read_u64(start), 0);
+        ram.write(start + 8, &5u64.to_le_bytes());
+        let mut vcpu = vm.create_vcpu(0).unwrap();
+        vcpu.set_boot_regs(base, 42).unwrap();
+        vcpu.set_x(1, start).unwrap();
+        vcpu.set_x(3, 0x1000).unwrap(); // no memory here: ends the run
+        while !matches!(vcpu.run().unwrap(), VmExit::Mmio { .. }) {}
+        assert_eq!(ram.read_u64(start), 42);
+        assert_eq!(vcpu.get_x(2).unwrap(), 5);
     }
 }

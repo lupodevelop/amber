@@ -1168,6 +1168,9 @@ fn build_bootstrap(
     init.push_str("mount -t proc proc /proc\n");
     init.push_str("mount -t sysfs sysfs /sys\n");
     init.push_str("mount -t devtmpfs dev /dev\n");
+    // Each CPU may keep up to an eighth of the RAM in lists of its own, and what is
+    // there is not given back to the host. Keep it to a hundredth.
+    init.push_str("echo 100 > /proc/sys/vm/percpu_pagelist_high_fraction\n");
     // Seed the clock from the host: the guest has no RTC, so it would otherwise
     // boot at 1970 and every TLS handshake (apk/pip/npm/git over https) would fail
     // with "certificate not yet valid". For a template this bakes in the creation
