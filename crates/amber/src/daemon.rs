@@ -1385,9 +1385,16 @@ pub fn run_client(reference: &str, argv: &[String], opts: RunOpts) -> io::Result
     })
 }
 
+/// The full path of a template: the daemon runs in a directory of its own.
+fn template_path(template: &str) -> io::Result<String> {
+    let path = std::fs::canonicalize(template)
+        .map_err(|e| io::Error::new(e.kind(), format!("template {template}: {e}")))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// Fork interactively from a template: stream the resumed guest's console.
 pub fn fork_interactive(template: &str) -> io::Result<i32> {
-    stream_client(&Request::Fork { template: template.to_string(), interactive: true })
+    stream_client(&Request::Fork { template: template_path(template)?, interactive: true })
 }
 
 /// Run a fresh command in a fork of a ready-to-exec template: send `Exec`, then
@@ -1397,10 +1404,11 @@ pub fn fork_interactive(template: &str) -> io::Result<i32> {
 /// its end, while the command runs: it is not waited for, since a program that
 /// spawns us may leave us an idle stdin. A terminal is not read at all.
 pub fn exec(template: &str, cmd: &str) -> io::Result<i32> {
+    let template = template_path(template)?;
     let mut s = connect().ok_or_else(|| io::Error::other("no amberd (run 'amber up')"))?;
     proto::write_request(
         &mut s,
-        &Request::Exec { template: template.to_string(), cmd: cmd.to_string() },
+        &Request::Exec { template, cmd: cmd.to_string() },
     )?;
     let mut wr = s.try_clone()?;
     thread::spawn(move || {
@@ -1499,7 +1507,7 @@ pub fn run_detached(reference: &str, argv: &[String], opts: RunOpts) -> io::Resu
 
 /// Fork a detached VM from a warm template; returns its id and vsock UDS base.
 pub fn fork(template: &str) -> io::Result<(String, Option<String>)> {
-    match request(&Request::Fork { template: template.to_string(), interactive: false })? {
+    match request(&Request::Fork { template: template_path(template)?, interactive: false })? {
         Reply::Started { id, vsock } => Ok((id, vsock)),
         Reply::BudgetExceeded { budget, used, requested } => {
             Err(io::Error::other(budget_msg(budget, used, requested)))

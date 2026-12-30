@@ -8,6 +8,8 @@
 - The plugin updates amber when a new release comes out; it kept the first one it downloaded
   forever. `~/.cache/amber/macos-arm64` or `linux-arm64`, left by older versions, can be deleted.
 - The plugin no longer hangs when the assistant leaves the command's input open.
+- `amber exec` and `amber fork` look a relative template path up from your directory. They used
+  the directory `amber up` was run in, so `./box` could be another template.
 
 ## 0.3.1
 
