@@ -18,6 +18,8 @@
   to the Mac. They never did.
 - A machine gives freed memory back within seconds even when it is little; up to an eighth of its
   RAM could stay behind for a while. Rebuild templates to get this.
+- On a busy computer `amber exec` could lose input that came late and refuse more than 16 MB,
+  because it took a slow machine for one with an old template.
 
 ## 0.3.1
 
