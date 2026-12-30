@@ -32,11 +32,11 @@ A file that does not parse is ignored with a warning.
 | Key | Effect |
 | --- | --- |
 | `ram_budget` | Most memory that all machines together may reserve; unlimited if unset |
-| `pool_size` | Copies of a template kept ready for `amber fork` (default 1) |
+| `pool_size` | Copies of a template kept ready for `amber exec` and `amber fork` (default 1) |
 
 Each machine reserves its full memory limit, not what it uses. A machine that
 does not fit is refused. Copies waiting in the pool are stopped first to make
-room for `amber run`.
+room for others.
 
 ## `[template.<name>]`
 

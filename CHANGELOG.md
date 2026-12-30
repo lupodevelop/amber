@@ -8,6 +8,12 @@
 - The plugin updates amber when a new release comes out; it kept the first one it downloaded
   forever. `~/.cache/amber/macos-arm64` or `linux-arm64`, left by older versions, can be deleted.
 - The plugin no longer hangs when the assistant leaves the command's input open.
+- `amber exec` and `amber fork` look a relative template path up from your directory. They used
+  the directory `amber up` was run in, so `./box` could be another template.
+- `amber exec` uses the copy of the template that the daemon keeps ready, as `amber fork` does,
+  and takes about a third less time. The copy shows as paused in `amber ps`.
+- Rebuilding a template no longer leaves `amber fork` a copy of the old one, and many forks at
+  once no longer leave more than `pool_size` copies behind.
 
 ## 0.3.1
 
