@@ -16,6 +16,8 @@
   once no longer leave more than `pool_size` copies behind.
 - On macOS, machines started from a template with `exec` or `fork` give the memory they free back
   to the Mac. They never did.
+- A machine gives freed memory back within seconds even when it is little; up to an eighth of its
+  RAM could stay behind for a while. Rebuild templates to get this.
 
 ## 0.3.1
 
