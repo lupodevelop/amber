@@ -14,7 +14,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${WORK:-/tmp/amber-kvm-test}"
-KVER="${KVER:-6.12.93}"
+KVER="${KVER:-6.12.124}"
 mkdir -p "$WORK"
 command -v qemu-system-aarch64 >/dev/null || { echo "need qemu (brew install qemu)"; exit 1; }
 command -v docker >/dev/null || { echo "need docker"; exit 1; }

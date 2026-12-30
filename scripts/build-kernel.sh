@@ -15,11 +15,11 @@
 # version resin_defconfig was generated against).
 set -euo pipefail
 
-KVER="${KVER:-6.12.93}"
+KVER="${KVER:-6.12.124}"
 KMAJ="${KVER%%.*}"
 # Pinned SHA256 of linux-<KVER>.tar.xz (kernel.org). Bumping KVER requires setting
 # KSHA256 to the new digest, else the in-container check fails closed.
-KSHA256="${KSHA256:-492648a87c0b69c5ac7f43be64792b9000e3439550d4e82e4a14710c49094fa3}"
+KSHA256="${KSHA256:-9340ed5ac6412fe91d735c62b09b202cd74bc6e430b5eabbfd3fd931fc707174}"
 OUT="${OUT:-assets/Image}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
