@@ -67,12 +67,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: install nightly + cargo-fuzz
+      - name: install the pinned nightly + cargo-fuzz
         run: |
-          rustup toolchain install nightly --profile minimal
-          rustup component add --toolchain nightly rust-src
-          cargo install cargo-fuzz --locked
+          (cd fuzz && rustup toolchain install)
+          cargo install cargo-fuzz --version 0.13.2 --locked
       - name: fuzz vsock packet parser (2 min)
-        run: cd fuzz && cargo +nightly fuzz run vsock_packet -- -max_total_time=120
+        run: cd fuzz && cargo fuzz run vsock_packet -- -max_total_time=120
       - name: fuzz virtio descriptor chains (2 min)
-        run: cd fuzz && cargo +nightly fuzz run virtio_chain -- -max_total_time=120
+        run: cd fuzz && cargo fuzz run virtio_chain -- -max_total_time=120

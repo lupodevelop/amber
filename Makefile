@@ -28,13 +28,13 @@ uninstall:
 	rm -rf "$(PREFIX)/lib/amber" "$(PREFIX)/bin/amber" "$(PREFIX)/bin/amber-tui"
 	@echo "removed amber from $(PREFIX)"
 
-# Fuzz the guest→host parsers (untrusted-input attack surface). Needs nightly +
+# Fuzz the guest→host parsers (untrusted-input attack surface). Needs
 # cargo-fuzz; the rustup shims must win over any homebrew rust in PATH.
 # Usage: make fuzz TARGET=vsock_packet SECS=60   (targets: vsock_packet, virtio_chain)
 TARGET ?= vsock_packet
 SECS ?= 60
 fuzz:
-	cd fuzz && PATH="$$HOME/.cargo/bin:$$PATH" cargo +nightly fuzz run $(TARGET) -- -max_total_time=$(SECS)
+	cd fuzz && PATH="$$HOME/.cargo/bin:$$PATH" cargo fuzz run $(TARGET) -- -max_total_time=$(SECS)
 
 # Validate the Linux-only code (KVM backend, /proc paths, seccomp+Landlock) without
 # a Linux host: build + clippy + test + run the lockdown probe natively in an arm64
