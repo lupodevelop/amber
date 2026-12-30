@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end smoke test of the real pipeline: boot, networking, exec exit codes,
-# and snapshot/restore. Needs Hypervisor.framework (Apple Silicon) and the guest
-# assets in ./assets, so it cannot run in cross-platform CI — that is what the unit
-# tests (`make test`) are for. Run after `make` so the binary is built and signed.
+# fork and snapshot/restore. Needs a working hypervisor and the guest assets in
+# ./assets. Run after `make` so the binary is built and signed.
 #
 # Exits non-zero if any check fails. The network check needs outbound internet.
 set -uo pipefail
@@ -55,6 +54,12 @@ rm -f "$TMP/fifo"; mkfifo "$TMP/fifo"; exec 7<>"$TMP/fifo"
 fg="$("$BIN" exec "$TMP/tpl" -- 'echo no-hang' <&7 2>/dev/null)"
 exec 7>&-; rm -f "$TMP/fifo"
 [ "$fg" = "no-hang" ] && ok "exec does not hang on idle stdin" || bad "exec idle-stdin (got '$fg')"
+
+echo "== fork =="
+forks="$(for _ in 1 2; do "$BIN" fork "$TMP/tpl" 2>/dev/null | grep -oE 'vm[0-9]+' | head -1; done)"
+sleep 2
+up="$("$BIN" ps 2>/dev/null | awk '$3 == "running" { print $1 }' | grep -cxF "$forks")"
+[ "$up" = 2 ] && ok "two forks keep running" || bad "fork (got $up running)"
 "$BIN" down >/dev/null 2>&1
 
 echo "== snapshot / restore =="
@@ -63,7 +68,8 @@ AMBER_SNAPSHOT="$TMP/snap" AMBER_SNAPSHOT_AFTER_MS=1500 \
 if [ -f "$TMP/snap/mem.bin" ]; then
   "$BIN" restore "$TMP/snap" >"$TMP/restore.log" 2>&1 &
   rpid=$!
-  sleep 3
+  # An emulated machine can need much longer than a real one.
+  for _ in $(seq 60); do grep -q tick "$TMP/restore.log" && break; sleep 1; done
   kill "$rpid" 2>/dev/null
   wait "$rpid" 2>/dev/null # absorb the job-terminated notice
   grep -q tick "$TMP/restore.log" && ok "restore resumes the periodic timer" || bad "restore resumes the periodic timer"

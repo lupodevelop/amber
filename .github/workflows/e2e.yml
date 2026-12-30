@@ -1,7 +1,7 @@
 name: e2e
 
 # Heavy end-to-end lane: the KVM backend (boot, snapshot/restore, SMP teardown,
-# pause/resume) exercised hardware-free under QEMU TCG — three levels of emulation,
+# pause/resume, then the whole integration suite with networking) exercised hardware-free under QEMU TCG — three levels of emulation,
 # so it takes tens of minutes. Too slow for the per-push `ci` gate. Pure TCG: no
 # nested virt, so a stock arm64 runner works. The HVF e2e (scripts/integration-test.sh)
 # is NOT here — GitHub's macOS runners don't expose Hypervisor.framework — and stays
@@ -30,7 +30,7 @@ jobs:
       - name: install qemu (system arm64)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-arm
+          sudo apt-get install -y -qq qemu-system-arm qemu-efi-aarch64
           qemu-system-aarch64 --version | head -1
 
       # The kernel source tarball (kernel/.cache) and the built outer KVM-host
@@ -60,6 +60,15 @@ jobs:
 
       - name: kvm pause/resume
         run: ./scripts/kvm-pause-test.sh
+
+      - name: release bundle
+        run: |
+          ./scripts/build-agent.sh
+          cargo build --release -p ambervm
+          ./scripts/package-release.sh linux arm64
+
+      - name: integration suite (networking, exec, fork)
+        run: ./scripts/kvm-integration-test.sh
 
   fuzz-smoke:
     name: fuzz smoke (guest->host parsers)
