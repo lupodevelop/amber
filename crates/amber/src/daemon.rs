@@ -10,7 +10,7 @@ use amber_proto::{
     self as proto, read_frame, write_frame, write_reply, Reply, Request, RunOpts, VmInfo,
     TAG_REPLY, TAG_REQUEST, TAG_STDERR, TAG_STDIN, TAG_STDOUT,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -665,6 +665,7 @@ fn handle_exec(
             return Ok(());
         }
     };
+    let stamp = template_stamp(&template);
     let listen_path = format!("{}_1", fork_vsock_base(std::process::id(), &id));
     let _ = std::fs::remove_file(&listen_path);
     let result = UnixListener::bind(&listen_path).and_then(|listener| {
@@ -679,7 +680,8 @@ fn handle_exec(
             io::Error::other("exec agent did not connect")
         })?;
         log::debug!("exec: agent connected");
-        exec_relay(&mut conn, &mut stream, &cmd)
+        let takes_chunks = agent_takes_chunks(&mut conn, stamp)?;
+        exec_relay(&mut conn, &mut stream, &cmd, takes_chunks)
     });
 
     // Tear the worker down and clean up the sockets.
@@ -753,6 +755,27 @@ fn collect_input(client: &mut UnixStream) -> io::Result<Vec<u8>> {
     Ok(input)
 }
 
+/// How long a guest may take to say that its agent takes input in chunks. On a busy
+/// host that can be far longer than usual.
+const AGENT_HELLO: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// Templates whose agent said nothing: an older one, which never does.
+static SILENT_AGENTS: Mutex<BTreeSet<Stamp>> = Mutex::new(BTreeSet::new());
+
+/// Whether the agent takes input in chunks. Only the first command on an old template
+/// pays the whole wait; the later ones wait a little, in case that guest was just slow.
+fn agent_takes_chunks(conn: &mut UnixStream, template: Option<Stamp>) -> io::Result<bool> {
+    let silent = template.as_ref().is_some_and(|t| SILENT_AGENTS.locked().contains(t));
+    conn.set_read_timeout(Some(if silent { Duration::from_millis(100) } else { AGENT_HELLO }))?;
+    let takes_chunks = conn.read_exact(&mut [0u8; 5]).is_ok();
+    conn.set_read_timeout(None)?;
+    if let Some(t) = template {
+        let mut known = SILENT_AGENTS.locked();
+        if takes_chunks { known.remove(&t) } else { known.insert(t) };
+    }
+    Ok(takes_chunks)
+}
+
 /// Send the command and its input to the agent, relay its framed output to the
 /// client, and return the exit code. Agent frames: `[tag u8][len u32-le][payload]`
 /// with tag 0 = ready for input in chunks, 1 = stdout, 2 = stderr, 3 = exit
@@ -761,12 +784,8 @@ fn exec_relay(
     conn: &mut UnixStream,
     client: &mut UnixStream,
     cmd: &str,
+    takes_chunks: bool,
 ) -> io::Result<i32> {
-    // An older agent stays silent, so each of its commands pays this wait.
-    conn.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let takes_chunks = conn.read_exact(&mut [0u8; 5]).is_ok();
-    conn.set_read_timeout(None)?;
-
     conn.write_all(&(cmd.len() as u32).to_le_bytes())?;
     conn.write_all(cmd.as_bytes())?;
     if takes_chunks {
@@ -1929,7 +1948,33 @@ mod tests {
         let (mut client, _out) = UnixStream::pair().unwrap();
         agent.write_all(&[1, 2, 0, 0, 0, b'h', b'i']).unwrap();
         agent.shutdown(Shutdown::Write).unwrap();
-        assert!(exec_relay(&mut conn, &mut client, "true").is_err());
+        assert!(exec_relay(&mut conn, &mut client, "true", true).is_err());
+    }
+
+    #[test]
+    fn a_slow_guest_is_not_taken_for_one_with_an_old_agent() {
+        let template: Stamp = vec![(1, 2, 3)];
+        let ask = |greet_after: u64| {
+            let (mut agent, mut conn) = UnixStream::pair().unwrap();
+            let greeting = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(greet_after));
+                agent.write_all(&[0; 5]).unwrap();
+                agent
+            });
+            let takes_chunks = agent_takes_chunks(&mut conn, Some(template.clone())).unwrap();
+            drop(greeting.join());
+            takes_chunks
+        };
+        assert!(ask(400));
+        // silent once: from then on the wait is short
+        let (_agent, mut conn) = UnixStream::pair().unwrap();
+        assert!(!agent_takes_chunks(&mut conn, Some(template.clone())).unwrap());
+        let start = std::time::Instant::now();
+        assert!(!agent_takes_chunks(&mut conn, Some(template.clone())).unwrap());
+        assert!(start.elapsed() < AGENT_HELLO / 2);
+        // a template taken for an old one by mistake recovers
+        assert!(ask(0));
+        assert!(ask(400));
     }
 
     fn read_block(r: &mut UnixStream) -> Vec<u8> {
@@ -1944,9 +1989,8 @@ mod tests {
     fn input_reaches_the_command_while_it_runs() {
         let (mut agent, mut conn) = UnixStream::pair().unwrap();
         let (mut client, mut out) = UnixStream::pair().unwrap();
-        let relay = thread::spawn(move || exec_relay(&mut conn, &mut client, "cat"));
+        let relay = thread::spawn(move || exec_relay(&mut conn, &mut client, "cat", true));
 
-        agent.write_all(&[0; 5]).unwrap();
         assert_eq!(read_block(&mut agent), b"cat");
         let mut marker = [0u8; 4];
         agent.read_exact(&mut marker).unwrap();
@@ -1964,12 +2008,11 @@ mod tests {
 
     #[test]
     fn a_command_is_abandoned_when_its_client_leaves() {
-        let (mut agent, mut conn) = UnixStream::pair().unwrap();
+        let (_agent, mut conn) = UnixStream::pair().unwrap();
         let (mut client, mut out) = UnixStream::pair().unwrap();
-        agent.write_all(&[0; 5]).unwrap();
         write_frame(&mut out, TAG_STDIN, b"").unwrap();
         drop(out);
-        assert!(exec_relay(&mut conn, &mut client, "sleep 99").is_err());
+        assert!(exec_relay(&mut conn, &mut client, "sleep 99", true).is_err());
     }
 
     #[test]
@@ -1979,7 +2022,7 @@ mod tests {
         for chunk in [&b"one"[..], b"two", b""] {
             write_frame(&mut out, TAG_STDIN, chunk).unwrap();
         }
-        let relay = thread::spawn(move || exec_relay(&mut conn, &mut client, "cat"));
+        let relay = thread::spawn(move || exec_relay(&mut conn, &mut client, "cat", false));
         assert_eq!(read_block(&mut agent), b"cat");
         assert_eq!(read_block(&mut agent), b"onetwo");
         agent.write_all(&[3, 4, 0, 0, 0, 0, 0, 0, 0]).unwrap();
