@@ -47,7 +47,8 @@ cannot start. Approve the helper when they ask to run it outside.
 From a checkout, for development: `claude --plugin-dir integrations/claude-plugin`.
 
 No build needed: the first sandbox run downloads a prebuilt amber (binary, resin
-kernel, agent, userland) for this platform into `~/.cache/amber/`. You need an
+kernel, agent, userland) for this platform into `~/.cache/amber/`, and later runs keep
+it up to date. Set `AMBER_RELEASE` to a tag to stay on one release. You need an
 **arm64 host** (Apple Silicon, or arm64 Linux with `/dev/kvm`). To use your own
 source build instead, set `AMBER_HOME` to a checkout; see the `amber-install`
 skill.

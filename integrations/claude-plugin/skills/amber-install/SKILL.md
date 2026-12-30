@@ -27,15 +27,13 @@ isn't possible or fails.
 - **`mksquashfs`** packs the images: `brew install squashfs`, or `squashfs-tools` on
   Linux.
 
-## Force or pin the download
+## Updates
 
-```bash
-# Re-download the latest prebuilt and print its dir (used as AMBER_HOME):
-scripts/amber-fetch.sh   # in the directory of the amber-sandbox skill
-```
+The sandbox looks for a new release at most once a day and switches to it. Delete
+`~/.cache/amber/*.latest` to look right away.
 
 - `AMBER_REPO=owner/repo`: pull from a fork's releases.
-- `AMBER_RELEASE=v0.1.0`: pin a specific release (default: latest).
+- `AMBER_RELEASE=v0.3.1`: pin a specific release and turn updates off.
 
 ## Use a source checkout instead (development)
 
@@ -62,5 +60,5 @@ The prebuilt bundles are produced by the repo's `release` GitHub Actions workflo
 - **macOS "Hypervisor.framework" / signature errors** → the binary lost its
   signature; re-fetch, or in a checkout run `make sign`.
 - **Linux "permission denied" on `/dev/kvm`** → join the `kvm` group.
-- **exec hangs / "agent did not connect"** → restart the daemon from the bundle
-  dir: `./amber down && ./amber up`.
+- **exec hangs / "agent did not connect"** → stop the sandbox's daemon; the next run
+  starts it again. In the bundle directory: `XDG_RUNTIME_DIR="$PWD/run" ./amber down`.
