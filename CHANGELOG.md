@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - The Claude plugin checks the release's checksums.
 - `disk_bps` slows down only the machine's disk access. It froze all its devices while it
