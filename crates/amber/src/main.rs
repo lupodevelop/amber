@@ -1180,6 +1180,13 @@ fn build_bootstrap(
         "mount -t overlay overlay -o lowerdir=/base,upperdir=/scratch/u,workdir=/scratch/w /newroot\n",
     );
     init.push_str("mount -t devtmpfs dev /newroot/dev\n");
+    // devtmpfs holds only device nodes. Programs also expect terminals, shared memory
+    // and the standard streams by name.
+    init.push_str("mkdir -p /newroot/dev/pts /newroot/dev/shm\n");
+    init.push_str("mount -t devpts -o mode=620,ptmxmode=666 devpts /newroot/dev/pts\n");
+    init.push_str("mount -t tmpfs -o mode=1777,nosuid,nodev shm /newroot/dev/shm\n");
+    init.push_str("ln -s /proc/self/fd /newroot/dev/fd\n");
+    init.push_str("for f in 0:stdin 1:stdout 2:stderr; do ln -s fd/${f%:*} /newroot/dev/${f#*:}; done\n");
     init.push_str("mount -t proc proc /newroot/proc\n");
     init.push_str("mount -t sysfs sysfs /newroot/sys\n");
     // Data disks: mount pre-formatted ext4 images at /data, /data2, … Mount-only

@@ -9,6 +9,8 @@
 - The guest kernel no longer carries drivers and debugging features that a machine cannot use.
   Each machine started with `amber run` takes about 30 MB less, and templates half the disk.
   Rebuild templates to get this.
+- `/dev/shm`, `/dev/pts` and `/dev/fd` exist in a machine. Without them Python's
+  `multiprocessing` and programs that open a terminal failed. Rebuild templates to get this.
 
 ## 0.3.2
 

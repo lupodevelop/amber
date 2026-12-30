@@ -30,6 +30,9 @@ echo "$out" | grep -q __AMBER_OK__ && ok "boot + run echo" || bad "boot + run ec
 rc=$?
 [ "$rc" -eq 7 ] && ok "run returns the exit code" || bad "run returns the exit code (got $rc)"
 
+out="$("$BIN" run "$IMG" -- sh -c 'echo shared > /dev/shm/f && cat /dev/shm/f; echo piped | cat /dev/fd/0; script -qc "tty" /dev/null || ls /dev/pts/ptmx' 2>/dev/null)"
+case "$out" in *shared*piped*/dev/pts/*) ok "shared memory, /dev/fd and terminals";; *) bad "shared memory, /dev/fd and terminals (got '$out')";; esac
+
 echo "== network =="
 out="$("$BIN" run "$IMG" -- wget -qO- http://example.com 2>/dev/null)"
 echo "$out" | grep -qi "Example Domain" && ok "outbound TCP + DNS by name" || bad "outbound TCP + DNS by name"
