@@ -37,7 +37,7 @@ so `amber-hvf` implements its own, a GICv2. Snapshots on macOS depend on it.
 macOS allows one virtual machine per process, and a process is also a good
 isolation boundary. So the daemon does not run machines itself: it starts one
 child process for each, and clients talk to it over a Unix socket. It keeps the
-memory budget and a pool of copies ready for `amber fork`.
+memory budget and a pool of copies ready for `amber exec` and `amber fork`.
 
 ## Lockdown
 

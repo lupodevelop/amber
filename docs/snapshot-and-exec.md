@@ -16,6 +16,11 @@ amber exec ./box -- 'exit 7'; echo $?
 Every `exec` gets a new copy, which is discarded when the command ends. Standard
 output and standard error stay separate, and the exit code is returned.
 
+After the first `exec` or `fork` of a template, the daemon keeps a paused copy of it
+ready, so the next one starts sooner. `amber ps` lists it as paused, and it counts in
+the memory budget until something else needs the room. To keep more, set `pool_size`
+in [`amber.toml`](configuration.md).
+
 Memory, CPUs and network are fixed when the template is built. For heavier work,
 build it with more, for example `AMBER_MEM=2GiB amber template ...`.
 
@@ -41,9 +46,7 @@ rebuild them.
 ## Fork a template
 
 `amber fork ./box` starts a copy without running a command and prints its id,
-then the path of its vsock socket. The daemon keeps some copies ready, so this is
-faster than `exec`; set how many with `pool_size` in
-[`amber.toml`](configuration.md).
+then the path of its vsock socket.
 
 A copy made this way runs until `amber rm`. Copies of templates made by 0.2.0 or
 older stop after about five seconds: rebuild them.

@@ -13,7 +13,7 @@ use amber_proto::{
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -39,6 +39,8 @@ struct VmEntry {
     /// Host-side vsock UDS base for this worker, if it has one (all restored
     /// forks do). A host peer connects it and sends `CONNECT <port>\n`.
     vsock: Option<String>,
+    /// The template build a fork was restored from.
+    stamp: Option<Stamp>,
     /// The console of a detached VM, which clients can attach to. `None` for VMs
     /// whose output goes straight to one client or to a file.
     console: Option<Arc<Console>>,
@@ -158,9 +160,31 @@ impl<T> LockRecover<T> for Mutex<T> {
 
 type Registry = Arc<Mutex<HashMap<String, VmEntry>>>;
 
-/// Warm pool: template directory -> ids of pre-staged paused workers ready to be
-/// released. A fork pops one (a ~ms handoff) instead of spawning (~tens of ms).
-type Pool = Arc<Mutex<HashMap<String, Vec<String>>>>;
+/// Warm pool: template directory -> its pre-staged paused workers. A fork or an exec
+/// takes one (a ~ms handoff) instead of spawning (~tens of ms).
+type Pool = Arc<Mutex<HashMap<String, Staged>>>;
+
+#[derive(Default)]
+struct Staged {
+    ready: Vec<String>,
+    /// A thread is topping `ready` up. Only one at a time, or a burst of forks would
+    /// stage one copy each.
+    refilling: bool,
+}
+
+/// Identifies one build of a template: inode and modification time of the files a
+/// fork is restored from. None if there is no template.
+type Stamp = Vec<(u64, i64, i64)>;
+
+fn template_stamp(template: &str) -> Option<Stamp> {
+    ["mem.bin", "cpu.json"]
+        .iter()
+        .map(|f| {
+            let m = std::fs::metadata(std::path::Path::new(template).join(f)).ok()?;
+            Some((m.ino(), m.mtime(), m.mtime_nsec()))
+        })
+        .collect()
+}
 
 /// Default per-VM RAM when no template `ram_cap` applies (matches `VmConfig`).
 const DEFAULT_MEM_BYTES: u64 = 512 * 1024 * 1024;
@@ -350,6 +374,7 @@ fn reserve(
             stdout: None,
             stdin: None,
             vsock: None,
+            stamp: None,
             console: None,
             rss_history: Default::default(),
         },
@@ -364,15 +389,47 @@ fn reserve(
 fn evict_one_pooled(reg: &Registry, pool: &Pool) -> bool {
     let id = {
         let mut p = pool.locked();
-        p.values_mut().find_map(|v| v.pop())
+        p.values_mut().find_map(|s| s.ready.pop())
     };
     let Some(id) = id else { return false };
-    let mut g = reg.locked();
-    if let Some(e) = g.remove(&id) {
+    if let Some(e) = reg.locked().remove(&id) {
         e.kill.store(true, Ordering::Relaxed); // the supervisor reaps the process
     }
     log::info!("evicted pooled VM {id} to free budget");
     true
+}
+
+/// Take a ready copy of `template` out of the pool. Copies of an earlier build of
+/// the template are stopped: rebuilding rewrites the file their memory is mapped from.
+fn take_pooled(reg: &Registry, pool: &Pool, template: &str) -> Option<String> {
+    let current = template_stamp(template);
+    loop {
+        let id = pool.locked().get_mut(template)?.ready.pop()?;
+        let mut g = reg.locked();
+        match g.get(&id) {
+            Some(e) if current.is_some() && e.stamp == current => return Some(id),
+            Some(e) => {
+                e.kill.store(true, Ordering::Relaxed);
+                g.remove(&id);
+            }
+            None => {}
+        }
+    }
+}
+
+/// A paused fork of `template`: a ready one, or a new one if there is none.
+fn take_fork(
+    reg: &Registry,
+    counter: &AtomicU64,
+    pool: &Pool,
+    template: &str,
+) -> std::result::Result<String, Reply> {
+    if let Some(id) = take_pooled(reg, pool, template) {
+        return Ok(id);
+    }
+    let slot = reserve_with_evict(reg, counter, pool, template, &fork_opts(template))
+        .map_err(|(budget, used, requested)| Reply::BudgetExceeded { budget, used, requested })?;
+    spawn_paused(slot, pool, template).map_err(|e| Reply::Error { message: e.to_string() })
 }
 
 /// Reserve admission for a real VM, evicting warm-pool workers as needed to fit
@@ -437,13 +494,10 @@ fn fork_vsock_base(pid: u32, id: &str) -> String {
         .into_owned()
 }
 
-fn spawn_paused(
-    slot: Slot,
-    pool: &Pool,
-    template: &str,
-    vsock: Option<&str>,
-) -> io::Result<String> {
+fn spawn_paused(slot: Slot, pool: &Pool, template: &str) -> io::Result<String> {
     let (reg, id) = (slot.reg.clone(), slot.id.clone());
+    // Read before the restore starts, so that a rebuild during it shows.
+    let stamp = template_stamp(template);
 
     let dir = logs_dir();
     std::fs::create_dir_all(&dir)?;
@@ -457,14 +511,11 @@ fn spawn_paused(
     // there), so the worker runs in swgic mode regardless of the daemon's env.
     cmd.arg("restore").arg(template);
     cmd.env("AMBER_PAUSED", "1").env("AMBER_GIC", "sw");
-    // Every restored fork gets a vsock base: exec passes its own (the in-guest
-    // agent dials `<base>_1`); a plain fork gets a minted one so a host peer can
-    // reach the guest with `CONNECT <port>`. Always set — templates carry a vsock
-    // device, so a restore without a base would mismatch the device set.
-    let base = match vsock {
-        Some(v) => v.to_string(),
-        None => fork_vsock_base(std::process::id(), &id),
-    };
+    // Every restored fork gets a vsock base: the in-guest agent dials `<base>_1`,
+    // where exec listens, and a host peer can reach the guest with `CONNECT <port>`.
+    // Always set — templates carry a vsock device, so a restore without a base would
+    // mismatch the device set.
+    let base = fork_vsock_base(std::process::id(), &id);
     cmd.env("AMBER_VSOCK", &base);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(err);
     let (mut ctl_host, ctl_child) = attach_control(&mut cmd)?;
@@ -496,6 +547,8 @@ fn spawn_paused(
         e.stdout = cout;
         e.stdin = cin;
         e.vsock = Some(base.clone());
+        e.stamp = stamp;
+        e.info.paused = true;
     }
 
     let pool2 = pool.clone();
@@ -503,8 +556,8 @@ fn spawn_paused(
     thread::spawn(move || {
         let never = AtomicBool::new(false);
         let _ = supervise(&mut child, &slot.kill, &never);
-        if let Some(v) = pool2.locked().get_mut(&tmpl2) {
-            v.retain(|x| x != &slot.id);
+        if let Some(s) = pool2.locked().get_mut(&tmpl2) {
+            s.ready.retain(|x| x != &slot.id);
         }
         // SIGKILL skips the guest's Drop, so drop the host-side socket ourselves.
         let _ = std::fs::remove_file(&base);
@@ -514,14 +567,11 @@ fn spawn_paused(
 
 /// Release a paused worker by writing the go byte to its control channel.
 fn release(reg: &Registry, id: &str) -> bool {
-    let g = reg.locked();
-    match g.get(id).and_then(|e| e.control.as_ref()) {
-        Some(ctl) => {
-            let mut w: &UnixStream = ctl;
-            io::Write::write_all(&mut w, &[1u8]).is_ok()
-        }
-        None => false,
-    }
+    let mut g = reg.locked();
+    let Some(e) = g.get_mut(id) else { return false };
+    let Some(mut ctl) = e.control.as_ref() else { return false };
+    e.info.paused = false;
+    ctl.write_all(&[1u8]).is_ok()
 }
 
 /// Send one control frame to a VM by id and optionally record its paused state.
@@ -557,22 +607,9 @@ fn handle_fork(
     template: String,
     interactive: bool,
 ) -> io::Result<()> {
-    // Take a pre-warmed worker if the pool has one; otherwise stage one now.
-    let pooled = pool.locked().get_mut(&template).and_then(|v| v.pop());
-    let id = match pooled {
-        Some(id) => id,
-        None => {
-            let slot = match reserve_with_evict(&reg, &counter, &pool, &template, &fork_opts(&template)) {
-                Ok(slot) => slot,
-                Err((budget, used, requested)) => {
-                    return write_reply(&mut stream, &Reply::BudgetExceeded { budget, used, requested });
-                }
-            };
-            match spawn_paused(slot, &pool, &template, None) {
-                Ok(id) => id,
-                Err(e) => return write_reply(&mut stream, &Reply::Error { message: e.to_string() }),
-            }
-        }
+    let id = match take_fork(&reg, &counter, &pool, &template) {
+        Ok(id) => id,
+        Err(refusal) => return write_reply(&mut stream, &refusal),
     };
 
     // Grab the worker's console pipes before releasing it (paused, so silent until
@@ -608,10 +645,10 @@ fn handle_fork(
     }
 }
 
-/// Run one command in a fork of `template` over the vsock exec channel. Stage a
-/// dedicated worker with a private vsock base, listen for the in-guest agent's
-/// dial, release the fork, then relay the agent's stdout/stderr/exit frames to the
-/// client. One-shot and non-interactive; the worker is torn down at the end.
+/// Run one command in a fork of `template` over the vsock exec channel. Listen for
+/// the in-guest agent's dial, release the fork, then relay the agent's
+/// stdout/stderr/exit frames to the client. One-shot and non-interactive; the worker
+/// is torn down at the end.
 fn handle_exec(
     mut stream: UnixStream,
     reg: Registry,
@@ -620,52 +657,36 @@ fn handle_exec(
     template: String,
     cmd: String,
 ) -> io::Result<()> {
-    // A private vsock base for this exec; the agent dials `<base>_1`, where we
-    // listen. spawn_paused passes the base to the worker as AMBER_VSOCK.
-    let n = counter.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!("amber-exec-{}-{n}.sock", std::process::id()));
-    let base_str = base.to_string_lossy().into_owned();
-    let listen_path = format!("{base_str}_1");
-    let _ = std::fs::remove_file(&listen_path);
-    let listener = UnixListener::bind(&listen_path)?;
-    listener.set_nonblocking(true)?;
-
-    let staged = reserve_with_evict(&reg, &counter, &pool, &template, &fork_opts(&template))
-        .map_err(|(budget, used, requested)| Reply::BudgetExceeded { budget, used, requested })
-        .and_then(|slot| {
-            spawn_paused(slot, &pool, &template, Some(&base_str))
-                .map_err(|e| Reply::Error { message: e.to_string() })
-        });
-    let id = match staged {
+    let id = match take_fork(&reg, &counter, &pool, &template) {
         Ok(id) => id,
         Err(refusal) => {
-            let _ = std::fs::remove_file(&listen_path);
             write_reply(&mut stream, &refusal)?;
             let _ = io::copy(&mut stream, &mut io::sink());
             return Ok(());
         }
     };
-    // Resume the fork; its agent now dials our listener.
-    let released = release(&reg, &id);
-    log::debug!("exec: worker {id} released={released}, waiting for agent on {listen_path}");
+    let listen_path = format!("{}_1", fork_vsock_base(std::process::id(), &id));
+    let _ = std::fs::remove_file(&listen_path);
+    let result = UnixListener::bind(&listen_path).and_then(|listener| {
+        listener.set_nonblocking(true)?;
+        // Resume the fork; its agent now dials our listener.
+        let released = release(&reg, &id);
+        log::debug!("exec: worker {id} released={released}, waiting for agent on {listen_path}");
+        refill_pool(reg.clone(), counter, pool, template);
 
-    let result = match accept_timeout(&listener, Duration::from_secs(15)) {
-        Some(mut conn) => {
-            log::debug!("exec: agent connected");
-            exec_relay(&mut conn, &mut stream, &cmd)
-        }
-        None => {
+        let mut conn = accept_timeout(&listener, Duration::from_secs(15)).ok_or_else(|| {
             log::warn!("exec: agent did not connect within timeout");
-            Err(io::Error::other("exec agent did not connect"))
-        }
-    };
+            io::Error::other("exec agent did not connect")
+        })?;
+        log::debug!("exec: agent connected");
+        exec_relay(&mut conn, &mut stream, &cmd)
+    });
 
     // Tear the worker down and clean up the sockets.
     if let Some(flag) = reg.locked().get(&id).map(|e| e.kill.clone()) {
         flag.store(true, Ordering::Relaxed);
     }
     let _ = std::fs::remove_file(&listen_path);
-    let _ = std::fs::remove_file(&base);
 
     match result {
         Ok(code) => write_reply(&mut stream, &Reply::Exit { code })?,
@@ -852,15 +873,37 @@ fn relay_interactive(
 /// staging fails (e.g. the RAM budget is full), so the pool self-sizes to budget.
 fn refill_pool(reg: Registry, counter: Arc<AtomicU64>, pool: Pool, template: String) {
     let target = pool_target();
+    if std::mem::replace(&mut pool.locked().entry(template.clone()).or_default().refilling, true) {
+        return;
+    }
     thread::spawn(move || {
-        while pool.locked().get(&template).map_or(0, |v| v.len()) < target {
-            let Ok(slot) = reserve(&reg, &counter, &template, &fork_opts(&template)) else { break };
-            match spawn_paused(slot, &pool, &template, None) {
-                Ok(rid) => pool.locked().entry(template.clone()).or_default().push(rid),
-                Err(_) => break,
+        while !is_full(&pool, &template, target) {
+            let staged = reserve(&reg, &counter, &template, &fork_opts(&template))
+                .ok()
+                .and_then(|slot| spawn_paused(slot, &pool, &template).ok());
+            let mut p = pool.locked();
+            let entry = p.entry(template.clone()).or_default();
+            match staged {
+                Some(id) => entry.ready.push(id),
+                None => {
+                    entry.refilling = false;
+                    break;
+                }
             }
         }
     });
+}
+
+/// Whether `target` copies are ready. If so the refill is over, under the same lock:
+/// whoever takes a copy next starts another.
+fn is_full(pool: &Pool, template: &str, target: usize) -> bool {
+    let mut p = pool.locked();
+    let entry = p.entry(template.to_string()).or_default();
+    let full = entry.ready.len() >= target;
+    if full {
+        entry.refilling = false;
+    }
+    full
 }
 
 /// How many warm forks to keep per template: `[fleet].pool_size`, default 1.
@@ -1022,7 +1065,7 @@ fn handle(
     match req {
         Request::Templates => {
             let manifest = crate::manifest::Manifest::load().unwrap_or_default();
-            let staged = pool.locked().iter().map(|(t, ids)| (t.clone(), ids.len())).collect();
+            let staged = pool.locked().iter().map(|(t, s)| (t.clone(), s.ready.len())).collect();
             let templates = list_templates(&manifest, staged);
             write_reply(
                 &mut stream,
@@ -1647,6 +1690,7 @@ mod tests {
             stdout: None,
             stdin: None,
             vsock: None,
+            stamp: None,
             console: None,
             rss_history: Default::default(),
         }
@@ -1961,11 +2005,69 @@ mod tests {
         let e = fake_entry("vm1");
         let kill = e.kill.clone();
         reg.locked().insert("vm1".to_string(), e);
-        pool.locked().insert("tmpl".to_string(), vec!["vm1".to_string()]);
+        pool.locked().entry("tmpl".to_string()).or_default().ready.push("vm1".to_string());
 
         assert!(evict_one_pooled(&reg, &pool));
         assert!(!reg.locked().contains_key("vm1"));
         assert!(kill.load(Ordering::Relaxed), "supervisor must be told to reap");
+    }
+
+    /// A template directory and a pool that holds one copy of it, `vm1`.
+    fn pooled_template(name: &str) -> (String, Registry, Pool, Arc<AtomicBool>) {
+        let dir = std::env::temp_dir().join(format!("amber-pool-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["mem.bin", "cpu.json"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let template = dir.to_string_lossy().into_owned();
+        let mut entry = fake_entry("vm1");
+        entry.stamp = template_stamp(&template);
+        let kill = entry.kill.clone();
+        let reg: Registry = Arc::new(Mutex::new(HashMap::from([("vm1".to_string(), entry)])));
+        let pool: Pool = Default::default();
+        pool.locked().entry(template.clone()).or_default().ready.push("vm1".to_string());
+        (template, reg, pool, kill)
+    }
+
+    #[test]
+    fn a_ready_copy_is_taken_once() {
+        let (template, reg, pool, kill) = pooled_template("ready");
+        assert_eq!(take_pooled(&reg, &pool, &template).as_deref(), Some("vm1"));
+        assert_eq!(take_pooled(&reg, &pool, &template), None);
+        assert!(!kill.load(Ordering::Relaxed) && reg.locked().contains_key("vm1"));
+        std::fs::remove_dir_all(template).unwrap();
+    }
+
+    #[test]
+    fn a_copy_of_a_replaced_template_is_stopped_not_used() {
+        for file in ["mem.bin", "cpu.json"] {
+            let (template, reg, pool, kill) = pooled_template(file);
+            let path = std::path::Path::new(&template).join(file);
+            std::fs::write(path.with_extension("new"), "rebuilt").unwrap();
+            std::fs::rename(path.with_extension("new"), &path).unwrap();
+            assert_eq!(take_pooled(&reg, &pool, &template), None);
+            assert!(kill.load(Ordering::Relaxed) && reg.locked().is_empty());
+            std::fs::remove_dir_all(template).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_copy_of_a_deleted_template_is_stopped_not_used() {
+        let (template, reg, pool, kill) = pooled_template("deleted");
+        std::fs::remove_dir_all(&template).unwrap();
+        assert_eq!(take_pooled(&reg, &pool, &template), None);
+        assert!(kill.load(Ordering::Relaxed) && reg.locked().is_empty());
+    }
+
+    #[test]
+    fn a_refill_ends_only_when_the_pool_is_full() {
+        let (template, _, pool, _) = pooled_template("full");
+        pool.locked().get_mut(&template).unwrap().refilling = true;
+        assert!(!is_full(&pool, &template, 2));
+        assert!(pool.locked()[&template].refilling);
+        assert!(is_full(&pool, &template, 1));
+        assert!(!pool.locked()[&template].refilling);
+        std::fs::remove_dir_all(template).unwrap();
     }
 
     #[test]
