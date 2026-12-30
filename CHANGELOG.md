@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The Claude Code plugin also installs in Codex and, as a skill, in Gemini CLI. It can be added
+  straight from GitHub with `lupodevelop/amber`.
+
 ## 0.3.1
 
 - The Claude plugin checks the release's checksums.

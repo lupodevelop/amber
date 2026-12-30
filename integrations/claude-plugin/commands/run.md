@@ -8,7 +8,7 @@ Run this command inside an isolated amber microVM (not on the host) using the
 sandbox helper, and report its stdout, stderr, and exit code:
 
 ```bash
-"${CLAUDE_PLUGIN_ROOT}/scripts/amber-exec.sh" '$ARGUMENTS'
+"${CLAUDE_PLUGIN_ROOT}/skills/amber-sandbox/scripts/amber-exec.sh" '$ARGUMENTS'
 ```
 
 If the helper reports amber isn't set up, consult the `amber-install` skill, then

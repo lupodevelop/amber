@@ -24,14 +24,14 @@ isn't possible or fails.
   quarantine so it can run. Nothing else to configure.
 - **Linux (arm64):** needs `/dev/kvm`; your user must be in the `kvm` group
   (`sudo usermod -aG kvm "$USER"` then re-login).
-- **Docker** is needed only to build a template's OCI image userland the first
-  time per image (e.g. `alpine:3`); it pulls and converts the image.
+- **`mksquashfs`** packs the images: `brew install squashfs`, or `squashfs-tools` on
+  Linux.
 
 ## Force or pin the download
 
 ```bash
 # Re-download the latest prebuilt and print its dir (used as AMBER_HOME):
-"${CLAUDE_PLUGIN_ROOT}/scripts/amber-fetch.sh"
+scripts/amber-fetch.sh   # in the directory of the amber-sandbox skill
 ```
 
 - `AMBER_REPO=owner/repo`: pull from a fork's releases.

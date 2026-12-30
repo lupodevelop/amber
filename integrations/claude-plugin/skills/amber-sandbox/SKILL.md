@@ -27,18 +27,25 @@ directly on the host.
 
 ## How to run a command
 
+Paths starting with `scripts/` are relative to the directory of this file. Call them by
+their absolute path.
+
+If your own tool runs commands in a sandbox, ask to run the helper outside it. It has to
+start a virtual machine, write to `~/.cache/amber`, and download amber and images. The
+command you pass is still confined to the microVM.
+
 Call the helper with a single shell command string. It prints the command's
 **stdout** to stdout, its **stderr** to stderr, and exits with the command's own
 **exit code**. Clean, separate streams, no marker parsing.
 
 ```bash
-"${CLAUDE_PLUGIN_ROOT}/scripts/amber-exec.sh" 'echo hello; uname -m; exit 0'
+scripts/amber-exec.sh 'echo hello; uname -m; exit 0'
 ```
 
 Multi-line scripts work; pass the whole thing as one argument:
 
 ```bash
-"${CLAUDE_PLUGIN_ROOT}/scripts/amber-exec.sh" '
+scripts/amber-exec.sh '
 set -e
 apk add --no-cache jq >/dev/null      # the default image is alpine:3
 echo "{\"x\":1}" | jq .x
@@ -59,7 +66,7 @@ later calls are warm forks (milliseconds).
 - `AMBER_HOME=<path>`: the amber checkout, if not auto-detected.
 
 ```bash
-AMBER_SANDBOX_IMAGE=python:3-alpine "${CLAUDE_PLUGIN_ROOT}/scripts/amber-exec.sh" \
+AMBER_SANDBOX_IMAGE=python:3-alpine scripts/amber-exec.sh \
   'python3 -c "print(6*7)"'
 ```
 
@@ -70,7 +77,7 @@ it), copy the directory **into** the sandbox and run there. The host copy is nev
 touched; the command runs on an isolated copy.
 
 ```bash
-"${CLAUDE_PLUGIN_ROOT}/scripts/amber-sandbox-repo.sh" <dir> '<command in the copy>'
+scripts/amber-sandbox-repo.sh <dir> '<command in the copy>'
 ```
 
 It tars `<dir>` in (excluding `.git`, `target`, `node_modules`, `.venv`, `dist`,
@@ -89,9 +96,9 @@ Two ways to get a compiler, interpreter, or build tool in the sandbox:
    fast, no network needed):
 
    ```bash
-   AMBER_SANDBOX_IMAGE=python:3-alpine "${CLAUDE_PLUGIN_ROOT}/scripts/amber-exec.sh" 'python3 -c "print(6*7)"'
-   AMBER_SANDBOX_IMAGE=rust:alpine      "${CLAUDE_PLUGIN_ROOT}/scripts/amber-exec.sh" 'cargo --version'
-   AMBER_SANDBOX_IMAGE=node:alpine      "${CLAUDE_PLUGIN_ROOT}/scripts/amber-exec.sh" 'node -e "console.log(6*7)"'
+   AMBER_SANDBOX_IMAGE=python:3-alpine scripts/amber-exec.sh 'python3 -c "print(6*7)"'
+   AMBER_SANDBOX_IMAGE=rust:alpine scripts/amber-exec.sh 'cargo --version'
+   AMBER_SANDBOX_IMAGE=node:alpine scripts/amber-exec.sh 'node -e "console.log(6*7)"'
    ```
 
 2. **Install at runtime**: needs `AMBER_SANDBOX_NET=1`, and you must install and
@@ -99,7 +106,7 @@ Two ways to get a compiler, interpreter, or build tool in the sandbox:
    persist):
 
    ```bash
-   AMBER_SANDBOX_NET=1 "${CLAUDE_PLUGIN_ROOT}/scripts/amber-exec.sh" \
+   AMBER_SANDBOX_NET=1 scripts/amber-exec.sh \
      'apk add --no-cache gcc musl-dev >/dev/null && echo "int main(){return 0;}" > t.c && gcc t.c -o t && ./t && echo OK'
    ```
 
@@ -121,7 +128,8 @@ raise it: `AMBER_SANDBOX_MEM=2GiB` (rebuilds the template once).
 
 Nothing, usually: the **first run downloads a prebuilt amber** (binary, resin
 kernel, agent, userland) for this platform into `~/.cache/amber/` and uses it. You
-need an **arm64 host**: Apple Silicon (macOS, HVF) or arm64 Linux with `/dev/kvm`.
+need an **arm64 host**, Apple Silicon (macOS, HVF) or arm64 Linux with `/dev/kvm`,
+and `mksquashfs` (`brew install squashfs`, or `squashfs-tools` on Linux).
 If a run fails on a host requirement, a download problem, or you want to build from
 source, see the **`amber-install`** skill.
 
