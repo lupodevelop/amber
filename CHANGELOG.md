@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
 
 - The Claude Code plugin also installs in Codex and, as a skill, in Gemini CLI. It can be added
   straight from GitHub with `lupodevelop/amber`. If you added it from `./integrations`, remove

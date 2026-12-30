@@ -25,7 +25,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "amber-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "log",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "amber-hvf"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "amber-core",
  "libc",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "amber-image"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "hex",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "amber-kvm"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "amber-core",
  "kvm-bindings",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "amber-net"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "amber-core",
  "log",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "amber-proto"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "serde",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "amber-tui"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "amber-proto",
  "crossterm",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "ambervm"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "amber-core",
  "amber-hvf",
