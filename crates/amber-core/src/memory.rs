@@ -5,11 +5,16 @@
 
 use crate::{Error, Result};
 use std::ptr::NonNull;
+use std::sync::OnceLock;
+
+/// Empties the whole host pages at `(host, guest-physical address, length)`.
+pub type EmptyPages = fn(*mut u8, u64, usize) -> std::io::Result<()>;
 
 pub struct GuestMemory {
     host: NonNull<u8>,
     len: usize,
     base: u64,
+    empty_pages: OnceLock<EmptyPages>,
 }
 
 // The region is owned exclusively by the Vm; sharing across threads is mediated
@@ -39,6 +44,7 @@ impl GuestMemory {
                 .ok_or_else(|| Error::Mmap(std::io::Error::other("mmap returned null")))?,
             len,
             base,
+            empty_pages: OnceLock::new(),
         })
     }
 
@@ -71,6 +77,7 @@ impl GuestMemory {
                 .ok_or_else(|| Error::Mmap(std::io::Error::other("mmap returned null")))?,
             len,
             base,
+            empty_pages: OnceLock::new(),
         })
     }
 
@@ -104,8 +111,31 @@ impl GuestMemory {
             host: self.host.as_ptr(),
             base: self.base,
             len: self.len,
+            empty_pages: self.empty_pages.get().copied().unwrap_or(|p, _, len| empty_pages(p, len)),
         }
     }
+
+    /// For a backend whose guest does not follow changes to the host's mapping: how
+    /// to empty pages for both. Set it before the devices get their view.
+    pub fn on_empty_pages(&self, f: EmptyPages) {
+        let _ = self.empty_pages.set(f);
+    }
+}
+
+/// Drop the contents of whole host pages and give their memory back. On macOS advice
+/// is not enough: it does nothing to a snapshot's copy-on-write pages, and other pages
+/// are not counted again when they are reused. So they are replaced by new ones.
+pub fn empty_pages(host: *mut u8, len: usize) -> std::io::Result<()> {
+    let p = host.cast();
+    let ok = unsafe {
+        if cfg!(target_os = "macos") {
+            let (rw, new) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_FIXED | libc::MAP_ANON | libc::MAP_PRIVATE);
+            libc::mmap(p, len, rw, new, -1, 0) != libc::MAP_FAILED
+        } else {
+            libc::madvise(p, len, libc::MADV_DONTNEED) == 0
+        }
+    };
+    if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// A raw, copyable window into guest RAM. Holds no lifetime, so the caller is
@@ -117,6 +147,7 @@ pub struct GuestRam {
     host: *mut u8,
     base: u64,
     len: usize,
+    empty_pages: EmptyPages,
 }
 
 // Devices hold a GuestRam and now live behind a Mutex shared with secondary
@@ -129,7 +160,7 @@ impl GuestRam {
     /// A view of `backing` at any guest address, for proofs in other modules.
     #[cfg(kani)]
     pub(crate) fn any_over(backing: &mut [u8]) -> Self {
-        GuestRam { host: backing.as_mut_ptr(), base: kani::any(), len: backing.len() }
+        GuestRam { host: backing.as_mut_ptr(), base: kani::any(), len: backing.len(), empty_pages: |_, _, _| Ok(()) }
     }
 
     fn offset(&self, gpa: u64, n: usize) -> Option<usize> {
@@ -143,9 +174,19 @@ impl GuestRam {
         self.offset(gpa, n).is_some()
     }
 
-    /// Host pointer for a guest-physical range, if it lies within RAM. Used by
-    /// the balloon to `madvise` guest-reported free pages.
-    pub fn host_ptr_at(&self, gpa: u64, len: usize) -> Option<*mut u8> {
+    /// Give the host pages that lie entirely in `[start, end)` back to the host. The
+    /// guest reads zeros there until it writes again.
+    pub fn discard(&self, start: u64, end: u64) {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let Some((start, end)) = whole_pages(start, end, page) else { return };
+        let len = (end - start) as usize;
+        let Some(host) = self.host_ptr_at(start, len) else { return };
+        // Halfway through, host and guest could see different memory: stop the VM.
+        (self.empty_pages)(host, start, len).expect("give guest memory back");
+    }
+
+    /// Host pointer for a guest-physical range, if it lies within RAM.
+    fn host_ptr_at(&self, gpa: u64, len: usize) -> Option<*mut u8> {
         let off = self.offset(gpa, len)?;
         Some(unsafe { self.host.add(off) })
     }
@@ -195,6 +236,14 @@ impl GuestRam {
     pub fn write_u32(&self, gpa: u64, v: u32) {
         self.write(gpa, &v.to_le_bytes());
     }
+}
+
+/// The part of `[start, end)` made of whole pages. A host page can be larger than a
+/// guest one, and the rest of a partly covered page is still in use by the guest.
+fn whole_pages(start: u64, end: u64, page: u64) -> Option<(u64, u64)> {
+    let start = start.checked_next_multiple_of(page)?;
+    let end = end - end % page;
+    (start < end).then_some((start, end))
 }
 
 impl Drop for GuestMemory {
@@ -275,6 +324,16 @@ mod tests {
     }
 
     #[test]
+    fn only_host_pages_given_up_entirely_are_discarded() {
+        const HOST: u64 = 16384;
+        assert_eq!(whole_pages(HOST, HOST + 4096, HOST), None);
+        assert_eq!(whole_pages(4096, HOST, HOST), None);
+        assert_eq!(whole_pages(4096, 3 * HOST + 4096, HOST), Some((HOST, 3 * HOST)));
+        assert_eq!(whole_pages(HOST, 2 * HOST, HOST), Some((HOST, 2 * HOST)));
+        assert_eq!(whole_pages(u64::MAX - 1, u64::MAX, HOST), None);
+    }
+
+    #[test]
     fn host_ptr_at_only_inside_range() {
         let m = mem(0x1000);
         let r = m.ram();
@@ -288,12 +347,23 @@ mod tests {
 mod proofs {
     use super::*;
 
+    /// Whatever range the guest gives up, only pages inside it are discarded.
+    #[kani::proof]
+    fn a_discarded_page_was_given_up_entirely() {
+        let (start, end): (u64, u64) = (kani::any(), kani::any());
+        let page = if kani::any() { 4096 } else { 16384 };
+        if let Some((s, e)) = whole_pages(start, end, page) {
+            assert!(start <= s && s < e && e <= end);
+            assert!(s % page == 0 && e % page == 0);
+        }
+    }
+
     /// For every base, length and guest address, a range is accepted exactly when
     /// it lies inside RAM. The expected answer is computed in u128, where the sums
     /// cannot overflow.
     #[kani::proof]
     fn offset_accepts_exactly_the_ranges_inside_ram() {
-        let ram = GuestRam { host: NonNull::dangling().as_ptr(), base: kani::any(), len: kani::any() };
+        let ram = GuestRam { host: NonNull::dangling().as_ptr(), base: kani::any(), len: kani::any(), empty_pages: |_, _, _| Ok(()) };
         let (gpa, n): (u64, usize) = (kani::any(), kani::any());
 
         let (start, base) = (gpa as u128, ram.base as u128);
@@ -311,7 +381,7 @@ mod proofs {
     #[kani::proof]
     fn reads_and_writes_stay_inside_ram() {
         let mut backing = [0u8; 32];
-        let ram = GuestRam { host: backing.as_mut_ptr(), base: kani::any(), len: backing.len() };
+        let ram = GuestRam::any_over(&mut backing);
         let gpa: u64 = kani::any();
         let mut buf: [u8; 8] = kani::any();
         let n: usize = kani::any();

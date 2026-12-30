@@ -14,6 +14,8 @@
   and takes about a third less time. The copy shows as paused in `amber ps`.
 - Rebuilding a template no longer leaves `amber fork` a copy of the old one, and many forks at
   once no longer leave more than `pool_size` copies behind.
+- On macOS, machines started from a template with `exec` or `fork` give the memory they free back
+  to the Mac. They never did.
 
 ## 0.3.1
 
