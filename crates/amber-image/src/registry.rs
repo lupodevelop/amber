@@ -203,9 +203,13 @@ impl Client {
         let mut reader = self.get(&url, "application/octet-stream")?.into_reader();
         // Stream to a temp file while hashing, with a hard size cap, instead of
         // buffering the whole (possibly hostile) blob in memory. The temp name
-        // means a cache hit is always a complete, verified file.
-        let tmp = cache_dir.join(format!("{hex}.partial"));
-        let got = write_blob(&mut reader, &tmp)?;
+        // means a cache hit is always a complete, verified file; each download has
+        // its own, since several can fetch the same blob at once.
+        let (pid, thread) = (std::process::id(), std::thread::current().id());
+        let tmp = cache_dir.join(format!("{hex}.{pid}.{thread:?}.partial"));
+        let got = write_blob(&mut reader, &tmp).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
         if got != hex {
             let _ = std::fs::remove_file(&tmp);
             return Err(Error::Digest {
@@ -498,6 +502,63 @@ mod tests {
             assert!(c.fetch_blob(digest, &cache).is_err(), "{digest}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The second download of a blob runs from start to end while the first is halfway.
+    #[test]
+    fn downloads_of_one_blob_do_not_disturb_each_other() {
+        let cache = std::env::temp_dir().join(format!("amber-pulls-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let body: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
+        let digest = digest_of(&body);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let fetch = || client(url.clone(), "latest").fetch_blob(&digest, &cache);
+
+        let (first, second) = std::thread::scope(|s| {
+            let accept = || {
+                let (mut conn, _) = server.accept().unwrap();
+                let _ = conn.read(&mut [0; 4096]).unwrap();
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                conn
+            };
+            let first = s.spawn(fetch);
+            let mut slow = accept();
+            slow.write_all(&body[..body.len() / 2]).unwrap();
+            while std::fs::read_dir(&cache).unwrap().next().is_none() {
+                std::thread::yield_now();
+            }
+            let second = s.spawn(fetch);
+            accept().write_all(&body).unwrap();
+            let second = second.join().unwrap();
+            slow.write_all(&body[body.len() / 2..]).unwrap();
+            (first.join().unwrap(), second)
+        });
+        for path in [first, second] {
+            assert_eq!(std::fs::read(path.unwrap()).unwrap(), body);
+        }
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1, "a partial file is left");
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// A connection that drops halfway.
+    #[test]
+    fn a_failed_download_leaves_nothing_in_the_cache() {
+        let cache = std::env::temp_dir().join(format!("amber-dropped-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let got = std::thread::scope(|s| {
+            let get = s.spawn(|| client(url, "latest").fetch_blob(&digest_of(b"whole"), &cache));
+            let (mut conn, _) = server.accept().unwrap();
+            let _ = conn.read(&mut [0; 4096]).unwrap();
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwho").unwrap();
+            drop(conn);
+            get.join().unwrap()
+        });
+        assert!(got.is_err());
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]
