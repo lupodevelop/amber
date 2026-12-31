@@ -17,7 +17,7 @@ install: build
 	mkdir -p "$(PREFIX)/lib/amber" "$(PREFIX)/bin"
 	cp "$(BIN)" "$(PREFIX)/lib/amber/amber"
 	cp "$(TUI)" "$(PREFIX)/lib/amber/amber-tui"
-	rm -rf "$(PREFIX)/lib/amber/assets"
+	rm -rf "$(PREFIX)/lib/amber/assets" "$(PREFIX)/lib/amber/install.sh"
 	cp -R assets "$(PREFIX)/lib/amber/assets"
 	codesign -f --entitlements $(ENTITLEMENTS) -s - "$(PREFIX)/lib/amber/amber"
 	ln -sf "$(PREFIX)/lib/amber/amber" "$(PREFIX)/bin/amber"

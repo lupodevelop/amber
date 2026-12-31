@@ -31,6 +31,7 @@ cp "$ROOT/assets/Image" "$dir/assets/Image"
 cp "$ROOT/assets/amber-agent" "$dir/assets/amber-agent"
 cp -R "$ROOT/assets/irx/." "$dir/assets/irx/"
 [ -f "$ROOT/amber.entitlements" ] && cp "$ROOT/amber.entitlements" "$dir/amber.entitlements"
+cp "$ROOT/scripts/install.sh" "$dir/install.sh"   # used by `amber update`
 # License + third-party attributions (busybox/musl/kernel) travel with the bundle.
 cp "$ROOT/LICENSE" "$dir/LICENSE"
 cp "$ROOT/NOTICE" "$dir/NOTICE"

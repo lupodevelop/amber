@@ -23,6 +23,8 @@ jobs:
         run: cargo test --workspace
       - name: plugin scripts
         run: ./scripts/plugin-test.sh
+      - name: amber update
+        run: cargo build -p ambervm && ./scripts/update-test.sh
 
   # Scan the dependency tree for RUSTSEC advisories on every push/PR so a CVE in a
   # transitive crate (the ureq -> rustls -> ring TLS path) can't land unnoticed.
@@ -76,6 +78,8 @@ jobs:
         run: ./scripts/plugin-test.sh
       - name: build amber
         run: cargo build -p ambervm -p amber-tui
+      - name: amber update
+        run: ./scripts/update-test.sh
       - name: deny exec + writes (default policy)
         run: ./target/debug/amber __lockdown-probe | grep -q LOCKDOWN_OK
       - name: grant the allowed dir + network

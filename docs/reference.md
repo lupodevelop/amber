@@ -36,6 +36,7 @@ passed on as they are: `amber exec ./box -- sh -c "echo a b"`.
 | Command | What it does |
 | --- | --- |
 | `amber up`, `amber down` | Start or stop the daemon; stopping it ends every machine |
+| `amber update [--force]` | Install the latest release and restart the daemon as it was started |
 | `amber ps` | List machines with their memory limit (`CAP`) and actual use (`RSS`) |
 | `amber logs [-f] <id>` | Print a machine's output; `-f` follows it |
 | `amber pause <id>`, `amber resume <id>` | Freeze or continue a machine |
@@ -44,6 +45,11 @@ passed on as they are: `amber exec ./box -- sh -c "echo a b"`.
 | `amber balloon <id> <MiB>` | Ask a guest to give memory back |
 
 With no daemon, `amber run` boots the machine in its own process.
+
+`update` checks the download and tries the new release before it stops the daemon, and
+puts the old one back if the new daemon does not start. It refuses to end running
+machines unless you pass `--force`. Set `AMBER_RELEASE` to a tag to install that release.
+Templates still work after an update; build them again to get the new guest kernel.
 
 ## Images and disks
 

@@ -80,6 +80,8 @@ pub enum Request {
     Kill { id: String },
     /// Stop the daemon.
     Shutdown,
+    /// What it takes to start the daemon again as it is, and the machines it would end.
+    Origin,
     /// The daemon's RSS samples for every live VM: one series each, oldest first,
     /// at `HISTORY_INTERVAL_SECS` apart. The daemon samples whether or not anyone
     /// is watching, so a client that starts late still gets the backlog.
@@ -110,6 +112,9 @@ pub enum Reply {
     Budget { budget: u64, used: u64, rss: u64, machine: u64 },
     /// Admission refused to protect the budget. All values in bytes.
     BudgetExceeded { budget: u64, used: u64, requested: u64 },
+    /// The daemon's directory and environment, and its VMs without the copies of
+    /// templates it keeps ready.
+    Origin { dir: PathBuf, env: Vec<(String, String)>, vms: Vec<VmInfo> },
     /// Generic acknowledgement.
     Ok,
     /// A structured error.
