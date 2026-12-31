@@ -5,6 +5,11 @@
 - Templates and snapshots take far less disk space: only the memory in use is stored. An
   `alpine:3` template goes from 512 MB to about 65. Rebuild templates to get this.
 - On macOS, a machine started with `amber run` uses about 20 MB less memory.
+- The guest kernel is Linux 6.12.124; it was 6.12.93.
+- The guest kernel no longer carries drivers and debugging features that a machine cannot use.
+  Each machine started with `amber run` takes about 30 MB less, and templates half the disk.
+  Rebuild templates to get this.
+
 ## 0.3.2
 
 - The Claude Code plugin also installs in Codex and, as a skill, in Gemini CLI. It can be added
