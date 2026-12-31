@@ -8,6 +8,7 @@
 
 mod daemon;
 mod manifest;
+mod update;
 
 use amber_core::{Vm, VmConfig};
 use amber_proto as proto;
@@ -52,6 +53,7 @@ fn main() -> ExitCode {
         },
         Some("up") => cmd_up(),
         Some("down") => cmd_down(),
+        Some("update") => cmd_update(&args),
         Some("ps") => cmd_ps(),
         Some("rm") => cmd_rm(&args),
         Some("logs") => cmd_logs(&args),
@@ -104,6 +106,8 @@ usage: amber <command> [args]  |  amber --version
 
   daemon & fleet
     up | down                               start / stop the amberd daemon
+    update [--force]                        install the latest release and restart
+                                            the daemon (--force: end running VMs)
     ps                                      list VMs (ID PID STATE AGE CAP RSS
                                             [PORTS] IMAGE)
     logs [-f] <id>                          print a VM's output (-f: follow)
@@ -377,6 +381,27 @@ fn cmd_down() -> ExitCode {
         }
         Err(e) => {
             eprintln!("down failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_update(args: &[String]) -> ExitCode {
+    let force = match args.get(2..) {
+        Some([]) | None => false,
+        Some([flag]) if flag == "--force" => true,
+        _ => {
+            eprintln!("usage: amber update [--force]");
+            return ExitCode::FAILURE;
+        }
+    };
+    match update::update(force) {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("amber: {e}");
             ExitCode::FAILURE
         }
     }

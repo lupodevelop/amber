@@ -34,6 +34,8 @@ curl -fsSL https://raw.githubusercontent.com/lupodevelop/amber/main/scripts/inst
 The script installs the latest release in `~/.local`. Set `PREFIX` to choose
 another directory. To build it yourself, see [Building](docs/building.md).
 
+Later, `amber update` installs a newer release and restarts the daemon.
+
 > [!NOTE]
 > These pages follow the `main` branch. The [changelog](CHANGELOG.md) lists what
 > is not in a release yet.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `amber update` installs the latest release and restarts the daemon with the same directory and
+  environment. It stops if machines are running, unless you pass `--force`, and goes back to the
+  old release if the new daemon does not start.
+
 ## 0.3.3
 
 - Templates and snapshots take far less disk space: only the memory in use is stored. An

@@ -399,6 +399,21 @@ fn evict_one_pooled(reg: &Registry, pool: &Pool) -> bool {
     true
 }
 
+/// The VMs that someone started, without the copies kept ready for templates.
+fn started_vms(reg: &Registry, pool: &Pool) -> Vec<VmInfo> {
+    // A copy still being prepared is in the registry but not in the pool yet.
+    let end = std::time::Instant::now() + Duration::from_secs(2);
+    while pool.locked().values().any(|s| s.refilling) && std::time::Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let ready: Vec<String> = pool.locked().values().flat_map(|s| s.ready.clone()).collect();
+    reg.locked().values().map(|e| e.info.clone()).filter(|v| !ready.contains(&v.id)).collect()
+}
+
+fn utf8_env() -> Vec<(String, String)> {
+    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect()
+}
+
 /// Take a ready copy of `template` out of the pool. Copies of an earlier build of
 /// the template are stopped: rebuilding rewrites the file their memory is mapped from.
 fn take_pooled(reg: &Registry, pool: &Pool, template: &str) -> Option<String> {
@@ -1153,6 +1168,13 @@ fn handle(
                 None => write_reply(&mut stream, &Reply::Error { message: format!("no such vm: {id}") })?,
             }
         }
+        Request::Origin => {
+            let reply = match std::env::current_dir() {
+                Ok(dir) => Reply::Origin { dir, env: utf8_env(), vms: started_vms(&reg, &pool) },
+                Err(e) => Reply::Error { message: format!("its directory is gone: {e}") },
+            };
+            write_reply(&mut stream, &reply)?;
+        }
         Request::Shutdown => {
             write_reply(&mut stream, &Reply::Ok)?;
             // Kill every VM before exiting so detached ones aren't orphaned. Skip
@@ -1562,6 +1584,21 @@ pub fn run_detached(reference: &str, argv: &[String], opts: RunOpts) -> io::Resu
         Reply::BudgetExceeded { budget, used, requested } => {
             Err(io::Error::other(budget_msg(budget, used, requested)))
         }
+        Reply::Error { message } => Err(io::Error::other(message)),
+        _ => Err(io::Error::other("unexpected reply")),
+    }
+}
+
+/// How the daemon was started, and the VMs that stopping it would end.
+pub struct Origin {
+    pub dir: std::path::PathBuf,
+    pub env: Vec<(String, String)>,
+    pub vms: Vec<VmInfo>,
+}
+
+pub fn origin() -> io::Result<Origin> {
+    match request(&Request::Origin)? {
+        Reply::Origin { dir, env, vms } => Ok(Origin { dir, env, vms }),
         Reply::Error { message } => Err(io::Error::other(message)),
         _ => Err(io::Error::other("unexpected reply")),
     }
