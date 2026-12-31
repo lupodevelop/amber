@@ -1,14 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
 
 - Templates and snapshots take far less disk space: only the memory in use is stored. An
-  `alpine:3` template goes from 512 MB to about 65. Rebuild templates to get this.
-- On macOS, a machine started with `amber run` uses about 20 MB less memory.
+  `alpine:3` template goes from 512 MB to about 30. Rebuild templates to get this.
+- On macOS, an `alpine:3` machine started with `amber run` takes about 55 MB instead of 109.
 - The guest kernel is Linux 6.12.124; it was 6.12.93.
 - The guest kernel no longer carries drivers and debugging features that a machine cannot use.
-  Each machine started with `amber run` takes about 30 MB less, and templates half the disk.
-  Rebuild templates to get this.
+  It no longer has kprobes, ftrace, disk quotas or AppArmor. Rebuild templates to get it.
 - `/dev/shm`, `/dev/pts` and `/dev/fd` exist in a machine. Without them Python's
   `multiprocessing` and programs that open a terminal failed. Rebuild templates to get this.
 - `amber down` returns once the daemon has stopped. A command run right after it could be lost.
