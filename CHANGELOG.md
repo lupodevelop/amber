@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.4
 
 - `amber update` installs the latest release and restarts the daemon with the same directory and
   environment. It stops if machines are running, unless you pass `--force`, and goes back to the
